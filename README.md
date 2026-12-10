@@ -66,6 +66,8 @@ For more details, refer to the benchmark related pages in the [documentation](ht
 
 Comprehensive documentation for the package is available on the [PerfUtils Documentation](https://kzdev-net.github.io/kzdev.perfutils/) page.
 
+Linux container tests are documented in [Source/Tst/README.md](Source/Tst/README.md) (Linux Docker-based test run).
+
 ## Future Features
 
 The roadmap for this package includes plans to add additional performance-focused utilities as time allows.
