@@ -6,25 +6,30 @@
 #
 # Modes:
 #   unit    Run the standard test suite in the Linux container (default): verify the setup, build the image, verify the
-#           SDK and runtimes inside it, run the suite with the results directory mounted, and print a PASS or FAIL
-#           summary. Explicit tests are not run.
+#           SDK and runtimes inside it, run the suite with the results directory and the NuGet cache volume mounted, and
+#           print a PASS or FAIL summary. Explicit tests are not run. --tfm limits the run to one test target framework.
+#           --test-filter is passed to --filter and still does not execute Explicit tests.
 #   all     Run the unit suite as 'unit' does, then the Explicit stress tests (TestMode=Explicit) of the five CI projects,
 #           one project per container, serialized, in the CI invocation shape. Every segment runs even when an earlier
 #           one fails. Explicit results are written to <results>/explicit. Prints one result line per segment and a PASS
 #           or FAIL summary (exit 2 when any segment could not be tested, else 1 when any segment failed). Expect a long
-#           run time.
+#           run time. --tfm applies to the unit segment and every Explicit project. --test-filter applies to the unit
+#           segment as --filter and to Explicit projects as (TestMode=Explicit)&(<expression>).
 #   check   Verify the setup without building or running tests: derive the SDK line and runtime channels from the
 #           target frameworks, verify Source/global.json is on that SDK line, verify Docker is reachable in Linux
 #           containers mode, and verify the results directory can be used.
 #   clean   Remove the Linux test image (perfutils-linux-tests). A missing image is not an error. Refuses (exit 2) when
-#           containers created from the image exist; it never removes containers or host results.
+#           containers created from the image exist; it never removes containers or host results. Without
+#           --remove-nuget-volume the NuGet cache volume is left in place. With --remove-nuget-volume the volume
+#           perfutils-linux-nuget is also removed; a missing volume is not an error.
 #
 # Options:
 #   --results-dir <path>      Results directory (default: <repo>/TestResults/linux).
-#   --tfm <tfm>               Target framework filter (reserved for a later phase; rejected by unit, all, and clean).
-#   --test-filter <expr>      Test filter expression (reserved for a later phase; rejected by unit, all, and clean).
+#   --tfm <tfm>               Limit unit and all runs to one derived test target framework (for example net8.0).
+#   --test-filter <expr>      Restrict unit tests with a --filter expression. With all, Explicit projects combine it
+#                             with TestMode=Explicit.
 #   --coverage                Collect coverage (reserved for a later phase; rejected by unit, all, and clean).
-#   --remove-nuget-volume     With 'clean', also remove the NuGet cache volume (reserved for a later phase; rejected).
+#   --remove-nuget-volume     With 'clean', also remove the NuGet cache volume perfutils-linux-nuget.
 #   -h, --help                Show usage and exit 0.
 #
 # Exit codes: 0 = pass, 1 = the test run executed and failed, 2 = no test verdict exists (guard, usage, or environment
@@ -38,6 +43,8 @@ set -u
 
 LT_LABEL_WIDTH=19
 LT_IMAGE_NAME='perfutils-linux-tests'
+LT_NUGET_VOLUME_NAME='perfutils-linux-nuget'
+LT_NUGET_PACKAGES_PATH='/nuget'
 LT_CONTAINER_RESULTS_PATH='/app/Tst/linux-tests-results'
 # Projects that define TestMode=Explicit tests; must equal the explicit_projects list of the CI job test-explicit
 # (.github/workflows/ci.yml), in the same order. Each is Tst/<name>/<name>.csproj under the Source directory.
@@ -77,10 +84,11 @@ Modes (default: unit):
 
 Options:
   --results-dir <path>     Results directory (default: <repo>/TestResults/linux).
-  --tfm <tfm>              Target framework filter (reserved).
-  --test-filter <expr>     Test filter expression (reserved).
+  --tfm <tfm>              Limit unit and all runs to one test target framework (for example net8.0).
+  --test-filter <expr>     Restrict unit tests with a --filter expression. With all, Explicit projects keep
+                           TestMode=Explicit and combine the expression as (TestMode=Explicit)&(<expression>).
   --coverage               Collect coverage (reserved).
-  --remove-nuget-volume    With clean, also remove the NuGet cache volume (reserved).
+  --remove-nuget-volume    With clean, also remove the NuGet cache volume perfutils-linux-nuget.
   -h, --help               Show this help and exit 0.
 
 Exit codes: 0 = pass, 1 = test failure, 2 = guard, usage, or environment problem (nothing was tested).
@@ -187,8 +195,15 @@ LT_REMOVE_NUGET_VOLUME=0
 LT_HELP=0
 LT_PARSE_ERROR=""
 LT_FIRST_RESERVED=""
+LT_TFM_SPECIFIED=0
+LT_TEST_FILTER_SPECIFIED=0
+LT_TFM_SPELLING=""
+LT_TEST_FILTER_SPELLING=""
+LT_REMOVE_NUGET_VOLUME_SPELLING=""
+LT_FIRST_CLEAN_FILTER_SPELLING=""
+LT_TFM_NORMALIZED=""
 
-# Records the spelling of the first reserved option seen (rejected by the unit and clean modes until implemented).
+# Records the spelling of the first unimplemented option seen (rejected by unit, all, and clean until implemented).
 lt_note_reserved() {
     if [ -z "$LT_FIRST_RESERVED" ]; then
         LT_FIRST_RESERVED="$1"
@@ -226,8 +241,22 @@ lt_parse_args() {
                     --tfm) var=LT_TFM ;;
                     *) var=LT_TEST_FILTER ;;
                 esac
-                if [ "$arg" != "--results-dir" ]; then
-                    lt_note_reserved "$arg"
+                if [ "$arg" = "--tfm" ]; then
+                    LT_TFM_SPECIFIED=1
+                    if [ -z "$LT_TFM_SPELLING" ]; then
+                        LT_TFM_SPELLING="$arg"
+                    fi
+                    if [ -z "$LT_FIRST_CLEAN_FILTER_SPELLING" ]; then
+                        LT_FIRST_CLEAN_FILTER_SPELLING="$arg"
+                    fi
+                elif [ "$arg" = "--test-filter" ]; then
+                    LT_TEST_FILTER_SPECIFIED=1
+                    if [ -z "$LT_TEST_FILTER_SPELLING" ]; then
+                        LT_TEST_FILTER_SPELLING="$arg"
+                    fi
+                    if [ -z "$LT_FIRST_CLEAN_FILTER_SPELLING" ]; then
+                        LT_FIRST_CLEAN_FILTER_SPELLING="$arg"
+                    fi
                 fi
                 if [ $# -ge 1 ] && [ "${1#-}" = "$1" ]; then
                     lt_store_value "$arg" "$var" "$1"
@@ -238,8 +267,22 @@ lt_parse_args() {
                 ;;
             --results-dir=* | --tfm=* | --test-filter=*)
                 local name="${arg%%=*}"
-                if [ "$name" != "--results-dir" ]; then
-                    lt_note_reserved "$name"
+                if [ "$name" = "--tfm" ]; then
+                    LT_TFM_SPECIFIED=1
+                    if [ -z "$LT_TFM_SPELLING" ]; then
+                        LT_TFM_SPELLING="$name"
+                    fi
+                    if [ -z "$LT_FIRST_CLEAN_FILTER_SPELLING" ]; then
+                        LT_FIRST_CLEAN_FILTER_SPELLING="$name"
+                    fi
+                elif [ "$name" = "--test-filter" ]; then
+                    LT_TEST_FILTER_SPECIFIED=1
+                    if [ -z "$LT_TEST_FILTER_SPELLING" ]; then
+                        LT_TEST_FILTER_SPELLING="$name"
+                    fi
+                    if [ -z "$LT_FIRST_CLEAN_FILTER_SPELLING" ]; then
+                        LT_FIRST_CLEAN_FILTER_SPELLING="$name"
+                    fi
                 fi
                 case "$name" in
                     --results-dir) lt_store_value "$name" LT_RESULTS_DIR "${arg#*=}" ;;
@@ -252,11 +295,19 @@ lt_parse_args() {
                 LT_COVERAGE=1
                 ;;
             --remove-nuget-volume)
-                lt_note_reserved "$arg"
+                if [ -z "$LT_REMOVE_NUGET_VOLUME_SPELLING" ]; then
+                    LT_REMOVE_NUGET_VOLUME_SPELLING="$arg"
+                fi
                 LT_REMOVE_NUGET_VOLUME=1
                 ;;
-            --coverage=* | --remove-nuget-volume=*)
+            --coverage=*)
                 lt_note_reserved "${arg%%=*}"
+                lt_set_first_error "option '$arg' does not take a value"
+                ;;
+            --remove-nuget-volume=*)
+                if [ -z "$LT_REMOVE_NUGET_VOLUME_SPELLING" ]; then
+                    LT_REMOVE_NUGET_VOLUME_SPELLING="${arg%%=*}"
+                fi
                 lt_set_first_error "option '$arg' does not take a value"
                 ;;
             -*)
@@ -602,7 +653,7 @@ lt_tfm_list() {
 }
 
 lt_run_check() {
-    local source_root="$1" results_dir="$2" resolved warning channel_text
+    local source_root="$1" results_dir="$2" resolved warning channel_text directory_warning
     LT_PROBLEMS=0
 
     lt_out "linuxtest check"
@@ -666,6 +717,10 @@ lt_run_check() {
     lt_check_results_dir "$resolved"
     lt_report_line "Results directory" "$(lt_result_text)"
     lt_count_if_failed
+    directory_warning="$(lt_results_dir_warning "$resolved" "$source_root")"
+    if [ -n "$directory_warning" ]; then
+        lt_out "$directory_warning"
+    fi
 
     if [ -n "$LT_DV_WARNINGS" ]; then
         while IFS= read -r warning; do
@@ -774,6 +829,7 @@ lt_guard_sequence() {
     fi
 
     lt_report_line "Image" "$LT_IMAGE_NAME"
+    lt_report_line "NuGet volume" "$LT_NUGET_VOLUME_NAME"
     lt_report_line "Results directory" "$LT_GUARD_RESULTS_PATH"
     if [ -n "$LT_DV_WARNINGS" ]; then
         while IFS= read -r warning; do
@@ -806,21 +862,77 @@ lt_explicit_layout_problem() {
     fi
 }
 
-# Shared prepare sequence of the run modes: guard sequence, optional Explicit file preflight, results directory creation,
-# one image build, and one in-image assertion. Prints the FAIL summary itself when a step fails. Arguments: mode,
-# source-root, results-dir, check-explicit (0 or 1). Returns 0 on success and sets LT_PREPARE_RESULTS_PATH; returns 1 on
-# failure. The derivation is left in the LT_DV_* variables.
+# Validates LT_TFM against the derived test target frameworks. Sets LT_TFM_NORMALIZED on success. Prints the FAIL
+# reason through the caller. Returns 0 on success, 1 on failure, and sets LT_TFM_REASON.
+LT_TFM_REASON=""
+lt_validate_tfm() {
+    local value="$1" lowered major minor normalized tfm found=0
+    LT_TFM_REASON=""
+    LT_TFM_NORMALIZED=""
+    lowered="$(lt_lower "$value")"
+    if ! [[ "$lowered" =~ ^net([0-9]+)\.([0-9]+)$ ]]; then
+        LT_TFM_REASON="invalid target framework filter '${value}'"
+        return 1
+    fi
+    major=$((10#${BASH_REMATCH[1]}))
+    minor=$((10#${BASH_REMATCH[2]}))
+    normalized="net${major}.${minor}"
+    while IFS= read -r tfm; do
+        [ -z "$tfm" ] && continue
+        if [ "$tfm" = "$normalized" ]; then
+            found=1
+            break
+        fi
+    done <<< "$LT_DV_TEST_TFMS"
+    if [ "$found" -ne 1 ]; then
+        LT_TFM_REASON="unknown test target framework '${value}'"
+        return 1
+    fi
+    LT_TFM_NORMALIZED="$normalized"
+    return 0
+}
+
+# Prints the unit-segment start line. Unfiltered wording stays comparable with earlier phases.
+lt_unit_start_line() {
+    local tfm="$1" test_filter="$2" tfm_text text
+    if [ -z "$tfm" ] && [ -z "$test_filter" ]; then
+        printf '%s' "linuxtest: running unit tests in the container (Release, all test TFMs, Explicit tests excluded) ..."
+        return 0
+    fi
+    tfm_text="all test TFMs"
+    if [ -n "$tfm" ]; then
+        tfm_text="$tfm"
+    fi
+    text="linuxtest: running unit tests in the container (Release, ${tfm_text}, Explicit tests excluded"
+    if [ -n "$test_filter" ]; then
+        text="${text}, filter: ${test_filter}"
+    fi
+    printf '%s' "${text}) ..."
+}
+
+# Shared prepare sequence of the run modes: guard sequence, optional Explicit file preflight, TFM filter validation,
+# results directory creation, one image build, and one in-image assertion. Prints the FAIL summary itself when a step
+# fails. Arguments: mode, source-root, results-dir, check-explicit (0 or 1). Returns 0 on success and sets
+# LT_PREPARE_RESULTS_PATH; returns 1 on failure. The derivation is left in the LT_DV_* variables.
 LT_PREPARE_RESULTS_PATH=""
 lt_prepare() {
     local mode="$1" source_root="$2" results_dir="$3" check_explicit="$4" results_path rc line problem
     local -a build_args=() assert_args=()
     LT_PREPARE_RESULTS_PATH=""
+    LT_TFM_NORMALIZED=""
 
     if ! lt_guard_sequence "$mode" "$source_root" "$results_dir"; then
         lt_fail_summary "$mode" "$LT_GUARD_REASON" ""
         return 1
     fi
     results_path="$LT_GUARD_RESULTS_PATH"
+
+    if [ -n "$LT_TFM" ]; then
+        if ! lt_validate_tfm "$LT_TFM"; then
+            lt_fail_summary "$mode" "$LT_TFM_REASON" ""
+            return 1
+        fi
+    fi
 
     if [ "$check_explicit" -eq 1 ]; then
         problem="$(lt_explicit_layout_problem "$source_root")"
@@ -869,15 +981,31 @@ LT_SEG_STATUS=""
 LT_SEG_REASON=""
 LT_SEG_FILES=0
 
-# Runs the standard unit suite in the container (the image default command). Argument: results-path.
+# Runs the standard unit suite in the container with a script-owned command that matches the image default CMD when no
+# filter is set. Argument: results-path.
 lt_unit_segment() {
     local results_path="$1" rc count
+    local -a run_args=()
     LT_SEG_STATUS="PASS"
     LT_SEG_REASON=""
     LT_SEG_FILES=0
 
-    lt_out "linuxtest: running unit tests in the container (Release, all test TFMs, Explicit tests excluded) ..."
-    docker run --rm --mount "type=bind,source=${results_path},target=${LT_CONTAINER_RESULTS_PATH}" "$LT_IMAGE_NAME"
+    lt_out "$(lt_unit_start_line "$LT_TFM_NORMALIZED" "$LT_TEST_FILTER")"
+    run_args=(run --rm
+        --mount "type=volume,source=${LT_NUGET_VOLUME_NAME},target=${LT_NUGET_PACKAGES_PATH}"
+        -e "NUGET_PACKAGES=${LT_NUGET_PACKAGES_PATH}"
+        --mount "type=bind,source=${results_path},target=${LT_CONTAINER_RESULTS_PATH}"
+        "$LT_IMAGE_NAME"
+        dotnet test KZDev.PerfUtils.slnx -c Release --no-build
+        --logger "xunit;LogFileName={assembly}.{framework}.results.xml"
+        --results-directory "$LT_CONTAINER_RESULTS_PATH")
+    if [ -n "$LT_TFM_NORMALIZED" ]; then
+        run_args+=(--framework "$LT_TFM_NORMALIZED")
+    fi
+    if [ -n "$LT_TEST_FILTER" ]; then
+        run_args+=(--filter "$LT_TEST_FILTER")
+    fi
+    docker "${run_args[@]}"
     rc=$?
     if [ "$rc" -ge 125 ] && [ "$rc" -le 127 ]; then
         LT_SEG_STATUS="ERROR"
@@ -903,13 +1031,24 @@ lt_unit_segment() {
 # project.
 lt_explicit_segment() {
     local results_path="$1" project="$2" rc count explicit_path
+    local -a run_args=()
     LT_SEG_STATUS="PASS"
     LT_SEG_REASON=""
     LT_SEG_FILES=0
 
     lt_out "linuxtest: running Explicit tests for ${project} in the container (serialized, TestMode=Explicit) ..."
-    docker run --rm --mount "type=bind,source=${results_path},target=${LT_CONTAINER_RESULTS_PATH}" "$LT_IMAGE_NAME" \
-        bash "$LT_CONTAINER_EXPLICIT_HELPER_PATH" "$project"
+    run_args=(run --rm
+        --mount "type=volume,source=${LT_NUGET_VOLUME_NAME},target=${LT_NUGET_PACKAGES_PATH}"
+        -e "NUGET_PACKAGES=${LT_NUGET_PACKAGES_PATH}"
+        --mount "type=bind,source=${results_path},target=${LT_CONTAINER_RESULTS_PATH}")
+    if [ -n "$LT_TFM_NORMALIZED" ]; then
+        run_args+=(-e "LINUXTEST_TFM=${LT_TFM_NORMALIZED}")
+    fi
+    if [ -n "$LT_TEST_FILTER" ]; then
+        run_args+=(-e "LINUXTEST_TEST_FILTER=${LT_TEST_FILTER}")
+    fi
+    run_args+=("$LT_IMAGE_NAME" bash "$LT_CONTAINER_EXPLICIT_HELPER_PATH" "$project")
+    docker "${run_args[@]}"
     rc=$?
     if [ "$rc" -ge 125 ] && [ "$rc" -le 127 ]; then
         LT_SEG_STATUS="ERROR"
@@ -1084,18 +1223,50 @@ lt_run_clean() {
         lt_fail_summary clean "could not query the image (docker image ls exit code ${rc})" ""
         return 2
     fi
+    local image_absent=0 image_text volume_text
     if [ -z "$(lt_trim "$images")" ]; then
-        lt_out "linuxtest: PASS (clean) - image '${LT_IMAGE_NAME}' not found; nothing to remove"
+        image_absent=1
+    else
+        docker rmi "$LT_IMAGE_NAME"
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            lt_fail_summary clean "could not remove the image (docker rmi exit code ${rc})" ""
+            return 2
+        fi
+    fi
+
+    if [ "$LT_REMOVE_NUGET_VOLUME" -ne 1 ]; then
+        if [ "$image_absent" -eq 1 ]; then
+            lt_out "linuxtest: PASS (clean) - image '${LT_IMAGE_NAME}' not found; nothing to remove"
+        else
+            lt_out "linuxtest: PASS (clean) - image '${LT_IMAGE_NAME}' removed"
+        fi
         return 0
     fi
 
-    docker rmi "$LT_IMAGE_NAME"
-    rc=$?
-    if [ "$rc" -ne 0 ]; then
-        lt_fail_summary clean "could not remove the image (docker rmi exit code ${rc})" ""
-        return 2
+    local volume_absent=0
+    if ! docker volume inspect "$LT_NUGET_VOLUME_NAME" > /dev/null 2>&1; then
+        volume_absent=1
+    else
+        docker volume rm "$LT_NUGET_VOLUME_NAME"
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            lt_fail_summary clean "could not remove the NuGet volume (docker volume rm exit code ${rc})" ""
+            return 2
+        fi
     fi
-    lt_out "linuxtest: PASS (clean) - image '${LT_IMAGE_NAME}' removed"
+
+    if [ "$image_absent" -eq 1 ]; then
+        image_text="image '${LT_IMAGE_NAME}' not found; nothing to remove"
+    else
+        image_text="image '${LT_IMAGE_NAME}' removed"
+    fi
+    if [ "$volume_absent" -eq 1 ]; then
+        volume_text="NuGet volume '${LT_NUGET_VOLUME_NAME}' not found; nothing to remove"
+    else
+        volume_text="NuGet volume '${LT_NUGET_VOLUME_NAME}' removed"
+    fi
+    lt_out "linuxtest: PASS (clean) - ${image_text}; ${volume_text}"
     return 0
 }
 
@@ -1114,6 +1285,21 @@ lt_main() {
 
     if { [ "$LT_MODE" = "unit" ] || [ "$LT_MODE" = "all" ] || [ "$LT_MODE" = "clean" ]; } && [ -n "$LT_FIRST_RESERVED" ]; then
         lt_err "linuxtest: error: option '${LT_FIRST_RESERVED}' is not implemented yet and cannot be used with '${LT_MODE}'."
+        lt_usage_lines >&2
+        return 2
+    fi
+
+    if [ "$LT_MODE" = "clean" ] && [ -n "$LT_FIRST_CLEAN_FILTER_SPELLING" ]; then
+        lt_err "linuxtest: error: option '${LT_FIRST_CLEAN_FILTER_SPELLING}' cannot be used with 'clean'."
+        lt_usage_lines >&2
+        return 2
+    fi
+    if { [ "$LT_MODE" = "unit" ] || [ "$LT_MODE" = "all" ]; } && [ "$LT_REMOVE_NUGET_VOLUME" -eq 1 ]; then
+        local spelling="$LT_REMOVE_NUGET_VOLUME_SPELLING"
+        if [ -z "$spelling" ]; then
+            spelling="--remove-nuget-volume"
+        fi
+        lt_err "linuxtest: error: option '${spelling}' cannot be used with '${LT_MODE}'."
         lt_usage_lines >&2
         return 2
     fi

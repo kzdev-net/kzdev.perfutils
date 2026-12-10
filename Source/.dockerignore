@@ -1,7 +1,9 @@
 # Docker build context for linuxtest.dockerfile is the Source directory.
 # Keep host-only build output, test output, and IDE state out of the context.
 # Everything the solution needs (projects, props, targets, packages files, global.json, .editorconfig,
-# Dev and Perf projects, Tst runner/runsettings files) must stay in the context.
+# Dev and Perf projects, Tst runner/runsettings files, Docs/, Notes/) must stay in the context.
+# Host entry scripts are excluded by exact name so a script-only edit does not invalidate image layers.
+# Keep linuxtest-assert.sh and linuxtest-explicit.sh in the context; they run inside the image.
 
 # Build output
 **/bin
@@ -19,3 +21,7 @@
 **/.idea
 **/.vscode
 **/*.user
+
+# Host scripts (not needed inside the image)
+linuxtest.ps1
+linuxtest.sh

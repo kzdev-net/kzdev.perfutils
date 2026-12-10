@@ -11,14 +11,20 @@
 #      xUnit.* settings (xUnit.Explicit=only xUnit.MaxParallelThreads=1 xUnit.ParallelizeAssembly=false
 #      xUnit.ParallelizeTestCollections=false).
 #
+# Optional host inputs (unset and empty are treated the same):
+#   LINUXTEST_TFM          When set, add --framework <value> to the Explicit dotnet test.
+#   LINUXTEST_TEST_FILTER  When set, use --filter "(TestMode=Explicit)&(<value>)" so the trait constraint stays required.
+#
 # xUnit result files are written to <results mount>/explicit so they can never overwrite the unit results, which are
 # written directly in the results mount. Stale result files for this project in that folder are removed first, so the
 # evidence checked afterwards belongs to this run.
 #
-# Exit codes: the exit code of 'dotnet test' when it is non-zero (a test verdict); 0 when the tests passed and at least
-# one test was executed (neither skipped nor not run); 126 when the helper could not run or could not show that any
-# Explicit test was executed (bad argument, missing project or overlay file, no xunit.runner.json to overlay, or no
-# executed test in the result files).
+# Exit codes: the exit code of 'dotnet test' when it is non-zero (a test verdict), except that a filtered run whose
+# non-zero exit means only that no tests matched is treated as success; 0 when the tests passed and, for an unfiltered
+# run, at least one test was executed (neither skipped nor not run); 126 when the helper could not run or could not show
+# that any Explicit test was executed on an unfiltered run (bad argument, missing project or overlay file, no
+# xunit.runner.json to overlay, or no executed test in the result files). A filtered run that exits 0 with at least one
+# result file succeeds even when zero tests executed.
 #
 # Note: no 'set -e'. Control flow and exit codes are explicit.
 
@@ -29,6 +35,12 @@ bin_dir="/artifacts/bin"
 overlay_source="${app_dir}/Tst/xunit.runner.explicit.json"
 results_dir="${app_dir}/Tst/linux-tests-results/explicit"
 helper_error_code=126
+tfm="${LINUXTEST_TFM:-}"
+test_filter="${LINUXTEST_TEST_FILTER:-}"
+filtered=0
+if [ -n "$test_filter" ]; then
+    filtered=1
+fi
 
 lt_fail() {
     printf 'linuxtest-explicit: error: %s\n' "$1" >&2
@@ -71,27 +83,66 @@ fi
 find "$results_dir" -maxdepth 1 -type f -name "${project}.*.results.xml" -delete 2> /dev/null
 
 cd "$app_dir" || lt_fail "cannot change directory to ${app_dir}."
-dotnet test "$project_file" -c Release --no-build --filter "TestMode=Explicit" \
-    --logger "xunit;LogFileName={assembly}.{framework}.results.xml" --results-directory "$results_dir" \
-    -- xUnit.Explicit=only xUnit.MaxParallelThreads=1 xUnit.ParallelizeAssembly=false xUnit.ParallelizeTestCollections=false
-test_rc=$?
-if [ "$test_rc" -ne 0 ]; then
-    exit "$test_rc"
+
+filter_expr="TestMode=Explicit"
+if [ "$filtered" -eq 1 ]; then
+    filter_expr="(TestMode=Explicit)&(${test_filter})"
 fi
 
-# Evidence guard: a zero exit is only a pass when the result files show that Explicit tests actually ran. The xunit
-# logger writes one <test ... result="Pass|Fail|Skip|NotRun"> element per test.
+dotnet_args=(dotnet test "$project_file" -c Release --no-build --filter "$filter_expr")
+if [ -n "$tfm" ]; then
+    dotnet_args+=(--framework "$tfm")
+fi
+dotnet_args+=(--logger "xunit;LogFileName={assembly}.{framework}.results.xml" --results-directory "$results_dir")
+dotnet_args+=(-- xUnit.Explicit=only xUnit.MaxParallelThreads=1 xUnit.ParallelizeAssembly=false xUnit.ParallelizeTestCollections=false)
+
+test_output=""
+if [ "$filtered" -eq 1 ]; then
+    test_output="$("${dotnet_args[@]}" 2>&1)"
+    test_rc=$?
+    printf '%s\n' "$test_output"
+else
+    "${dotnet_args[@]}"
+    test_rc=$?
+fi
+
 file_count=0
 executed_count=0
+failed_count=0
 while IFS= read -r result_file; do
     [ -z "$result_file" ] && continue
     file_count=$((file_count + 1))
-    file_executed="$(grep -c -E '<test [^>]*result="(Pass|Fail)"' "$result_file")"
+    file_executed="$(grep -c -E '<test [^>]*result="(Pass|Fail)"' "$result_file" || true)"
+    file_failed="$(grep -c -E '<test [^>]*result="Fail"' "$result_file" || true)"
     executed_count=$((executed_count + ${file_executed:-0}))
+    failed_count=$((failed_count + ${file_failed:-0}))
 done < <(find "$results_dir" -maxdepth 1 -type f -name "${project}.*.results.xml")
+
+if [ "$test_rc" -ne 0 ]; then
+    if [ "$filtered" -eq 1 ] && [ "$failed_count" -eq 0 ]; then
+        no_match=0
+        case "$test_output" in
+            *"No test matches"* | *"no test matches"* | *"No tests matched"* | *"no tests matched"* | \
+            *"No test matches the given testcase filter"* | *"zero tests ran"*)
+                no_match=1
+                ;;
+        esac
+        if [ "$no_match" -eq 1 ]; then
+            printf 'linuxtest-explicit: %s: filtered run matched no Explicit test (dotnet test exit code %s).\n' \
+                "$project" "$test_rc"
+            exit 0
+        fi
+    fi
+    exit "$test_rc"
+fi
 
 if [ "$file_count" -eq 0 ]; then
     lt_fail "no result files for ${project} were written to ${results_dir}; cannot show that Explicit tests were executed."
+fi
+if [ "$filtered" -eq 1 ]; then
+    printf 'linuxtest-explicit: %s: %s Explicit test(s) executed across %s result file(s).\n' \
+        "$project" "$executed_count" "$file_count"
+    exit 0
 fi
 if [ "$executed_count" -eq 0 ]; then
     lt_fail "no Explicit test was executed for ${project} (${file_count} result file(s), none with an executed test)."

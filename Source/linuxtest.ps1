@@ -8,25 +8,31 @@
 
   Modes:
     unit    Run the standard test suite in the Linux container (default): verify the setup, build the image,
-            verify the SDK and runtimes inside it, run the suite with the results directory mounted, and print a
-            PASS or FAIL summary. Explicit tests are not run.
+            verify the SDK and runtimes inside it, run the suite with the results directory and the NuGet cache
+            volume mounted, and print a PASS or FAIL summary. Explicit tests are not run. -Tfm limits the run to
+            one test target framework. -TestFilter is passed to --filter and still does not execute Explicit tests.
     all     Run the unit suite as 'unit' does, then the Explicit stress tests (TestMode=Explicit) of the five CI
             projects, one project per container, serialized, in the CI invocation shape. Every segment runs even
             when an earlier one fails. Explicit results are written to <results>/explicit. Prints one result line
             per segment and a PASS or FAIL summary (exit 2 when any segment could not be tested, else 1 when any
-            segment failed). Expect a long run time.
+            segment failed). Expect a long run time. -Tfm applies to the unit segment and every Explicit project.
+            -TestFilter applies to the unit segment as --filter and to Explicit projects as
+            (TestMode=Explicit)&(<expression>).
     check   Verify the setup without building or running tests: derive the SDK line and runtime channels from
             the target frameworks, verify Source/global.json is on that SDK line, verify Docker is reachable in
             Linux containers mode, and verify the results directory can be used.
     clean   Remove the Linux test image (perfutils-linux-tests). A missing image is not an error. Refuses (exit 2)
-            when containers created from the image exist; it never removes containers or host results.
+            when containers created from the image exist; it never removes containers or host results. Without
+            -RemoveNugetVolume the NuGet cache volume is left in place. With -RemoveNugetVolume the volume
+            perfutils-linux-nuget is also removed; a missing volume is not an error.
 
   Options (parsed by this script, not by the PowerShell parameter binder, so that usage errors exit 2):
     -ResultsDir <path>   Results directory (default: <repo>/TestResults/linux).
-    -Tfm <tfm>           Target framework filter (reserved for a later phase; rejected by unit, all, and clean).
-    -TestFilter <expr>   Test filter expression (reserved for a later phase; rejected by unit, all, and clean).
+    -Tfm <tfm>           Limit unit and all runs to one derived test target framework (for example net8.0).
+    -TestFilter <expr>   Restrict unit tests with a --filter expression. With all, Explicit projects combine it
+                         with TestMode=Explicit.
     -Coverage            Collect coverage (reserved for a later phase; rejected by unit, all, and clean).
-    -RemoveNugetVolume   With 'clean', also remove the NuGet cache volume (reserved for a later phase; rejected).
+    -RemoveNugetVolume   With 'clean', also remove the NuGet cache volume perfutils-linux-nuget.
     -Help                Show usage and exit 0.
 
   Exit codes: 0 = pass, 1 = the test run executed and failed, 2 = no test verdict exists (guard, usage, or
@@ -46,6 +52,8 @@ $script:LtExcludedDirectoryNames = @(
 $script:LtModes = @('unit', 'all', 'check', 'clean')
 $script:LtLabelWidth = 19
 $script:LtImageName = 'perfutils-linux-tests'
+$script:LtNugetVolumeName = 'perfutils-linux-nuget'
+$script:LtNugetPackagesPath = '/nuget'
 $script:LtContainerResultsPath = '/app/Tst/linux-tests-results'
 $script:LtResultFilePattern = '.results.xml'
 # Directory names excluded by Source/.dockerignore (exact, case-sensitive segment match).
@@ -87,10 +95,11 @@ function Get-LtUsageLines {
         '',
         'Options:',
         '  -ResultsDir <path>   Results directory (default: <repo>/TestResults/linux).',
-        '  -Tfm <tfm>           Target framework filter (reserved).',
-        '  -TestFilter <expr>   Test filter expression (reserved).',
+        '  -Tfm <tfm>           Limit unit and all runs to one test target framework (for example net8.0).',
+        '  -TestFilter <expr>   Restrict unit tests with a --filter expression. With all, Explicit projects keep',
+        '                       TestMode=Explicit and combine the expression as (TestMode=Explicit)&(<expression>).',
         '  -Coverage            Collect coverage (reserved).',
-        '  -RemoveNugetVolume   With clean, also remove the NuGet cache volume (reserved).',
+        '  -RemoveNugetVolume   With clean, also remove the NuGet cache volume perfutils-linux-nuget.',
         '  -Help                Show this help and exit 0.',
         '',
         'Exit codes: 0 = pass, 1 = test failure, 2 = guard, usage, or environment problem (nothing was tested).')
@@ -144,17 +153,23 @@ function ConvertFrom-LtArguments {
     param([object[]]$Arguments)
 
     $parsed = @{
-        Mode              = $null
-        ResultsDir        = $null
-        Tfm               = $null
-        TestFilter        = $null
-        Coverage          = $false
-        RemoveNugetVolume = $false
-        Help              = $false
-        Error             = $null
-        FirstReserved     = $null
+        Mode                       = $null
+        ResultsDir                 = $null
+        Tfm                        = $null
+        TestFilter                 = $null
+        Coverage                   = $false
+        RemoveNugetVolume          = $false
+        Help                       = $false
+        Error                      = $null
+        FirstReserved              = $null
+        TfmSpecified               = $false
+        TestFilterSpecified        = $false
+        TfmSpelling                = $null
+        TestFilterSpelling         = $null
+        RemoveNugetVolumeSpelling  = $null
+        FirstCleanFilterSpelling   = $null
     }
-    $reservedKeys = @('Tfm', 'TestFilter', 'Coverage', 'RemoveNugetVolume')
+    $reservedKeys = @('Coverage')
     $valueOptions = @{ 'resultsdir' = 'ResultsDir'; 'tfm' = 'Tfm'; 'testfilter' = 'TestFilter' }
     $flagOptions = @{ 'coverage' = 'Coverage'; 'removenugetvolume' = 'RemoveNugetVolume'; 'help' = 'Help'; 'h' = 'Help' }
 
@@ -191,6 +206,24 @@ function ConvertFrom-LtArguments {
             if (($reservedKeys -contains $key) -and ($null -eq $parsed.FirstReserved)) {
                 $parsed.FirstReserved = '-' + $body
             }
+            if ($key -eq 'Tfm') {
+                $parsed.TfmSpecified = $true
+                if ($null -eq $parsed.TfmSpelling) {
+                    $parsed.TfmSpelling = '-' + $body
+                }
+                if ($null -eq $parsed.FirstCleanFilterSpelling) {
+                    $parsed.FirstCleanFilterSpelling = '-' + $body
+                }
+            }
+            if ($key -eq 'TestFilter') {
+                $parsed.TestFilterSpecified = $true
+                if ($null -eq $parsed.TestFilterSpelling) {
+                    $parsed.TestFilterSpelling = '-' + $body
+                }
+                if ($null -eq $parsed.FirstCleanFilterSpelling) {
+                    $parsed.FirstCleanFilterSpelling = '-' + $body
+                }
+            }
             $value = $null
             if ($null -ne $inline) {
                 $value = $inline
@@ -215,6 +248,11 @@ function ConvertFrom-LtArguments {
             $key = [string]$flagOptions[$body]
             if (($reservedKeys -contains $key) -and ($null -eq $parsed.FirstReserved)) {
                 $parsed.FirstReserved = '-' + $body
+            }
+            if ($key -eq 'RemoveNugetVolume') {
+                if ($null -eq $parsed.RemoveNugetVolumeSpelling) {
+                    $parsed.RemoveNugetVolumeSpelling = '-' + $body
+                }
             }
             if ($null -ne $inline) {
                 Set-LtFirstError $parsed ("option '" + $arg + "' does not take a value")
@@ -792,6 +830,10 @@ function Invoke-LtCheck {
     if ($results.Status -eq 'FAIL') {
         $problems++
     }
+    $directoryWarning = Get-LtResultsDirectoryWarning -ResultsPath $resultsPath -SourceRoot $SourceRoot
+    if ($directoryWarning.Length -gt 0) {
+        Write-LtOut $directoryWarning
+    }
 
     foreach ($warning in $derivation.Warnings) {
         Write-LtOut $warning
@@ -905,6 +947,7 @@ function Invoke-LtGuardSequence {
     }
 
     Write-LtReportLine 'Image' $script:LtImageName
+    Write-LtReportLine 'NuGet volume' $script:LtNugetVolumeName
     Write-LtReportLine 'Results directory' $resultsPath
     foreach ($warning in $derivation.Warnings) {
         Write-LtOut $warning
@@ -944,19 +987,71 @@ function Test-LtExplicitLayout {
     return 'missing required file(s) in ' + $SourceRoot + ': ' + ($missing -join ', ') + '.'
 }
 
-# Shared prepare sequence of the run modes: guard sequence, optional Explicit file preflight, results directory creation,
-# one image build, and one in-image assertion. Prints the FAIL summary itself when a step fails. Returns Ok, ResultsPath,
-# and Derivation.
-function Invoke-LtPrepare {
-    param([string]$Mode, [string]$SourceRoot, [string]$ResultsDir, [bool]$CheckExplicit)
+# Validates a -Tfm value against the derived test target frameworks. Returns Ok, Normalized, and Reason.
+function Test-LtTfmFilter {
+    param([string]$Value, [string[]]$TestTfms)
 
-    $outcome = [pscustomobject]@{ Ok = $false; ResultsPath = ''; Derivation = $null }
+    $result = [pscustomobject]@{ Ok = $false; Normalized = ''; Reason = '' }
+    $match = [regex]::Match($Value, '^net([0-9]+)\.([0-9]+)$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if (-not $match.Success) {
+        $result.Reason = "invalid target framework filter '" + $Value + "'"
+        return $result
+    }
+    $normalized = 'net' + [string][int]$match.Groups[1].Value + '.' + [string][int]$match.Groups[2].Value
+    if ($TestTfms -cnotcontains $normalized) {
+        $result.Reason = "unknown test target framework '" + $Value + "'"
+        return $result
+    }
+    $result.Ok = $true
+    $result.Normalized = $normalized
+    return $result
+}
+
+# Returns the unit-segment start line. Unfiltered wording stays comparable with earlier phases.
+function Get-LtUnitStartLine {
+    param([string]$Tfm, [string]$TestFilter)
+
+    if ([string]::IsNullOrEmpty($Tfm) -and [string]::IsNullOrEmpty($TestFilter)) {
+        return 'linuxtest: running unit tests in the container (Release, all test TFMs, Explicit tests excluded) ...'
+    }
+    $tfmText = 'all test TFMs'
+    if (-not [string]::IsNullOrEmpty($Tfm)) {
+        $tfmText = $Tfm
+    }
+    $text = 'linuxtest: running unit tests in the container (Release, ' + $tfmText + ', Explicit tests excluded'
+    if (-not [string]::IsNullOrEmpty($TestFilter)) {
+        $text += ', filter: ' + $TestFilter
+    }
+    return $text + ') ...'
+}
+
+# Shared prepare sequence of the run modes: guard sequence, optional Explicit file preflight, TFM filter validation,
+# results directory creation, one image build, and one in-image assertion. Prints the FAIL summary itself when a step
+# fails. Returns Ok, ResultsPath, Derivation, and NormalizedTfm.
+function Invoke-LtPrepare {
+    param([string]$Mode, [string]$SourceRoot, [string]$ResultsDir, [bool]$CheckExplicit, [string]$Tfm)
+
+    $outcome = [pscustomobject]@{ Ok = $false; ResultsPath = ''; Derivation = $null; NormalizedTfm = '' }
     $guard = Invoke-LtGuardSequence -Mode $Mode -SourceRoot $SourceRoot -ResultsDir $ResultsDir
     if (-not $guard.Ok) {
         Write-LtFailSummary -Mode $Mode -Reason $guard.Reason -ResultsPath ''
         return $outcome
     }
     $resultsPath = $guard.ResultsPath
+
+    if (-not [string]::IsNullOrEmpty($Tfm)) {
+        $shape = [regex]::Match($Tfm, '^net([0-9]+)\.([0-9]+)$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if (-not $shape.Success) {
+            Write-LtFailSummary -Mode $Mode -Reason ("invalid target framework filter '" + $Tfm + "'") -ResultsPath ''
+            return $outcome
+        }
+        $tfmCheck = Test-LtTfmFilter -Value $Tfm -TestTfms $guard.Derivation.TestTfms
+        if (-not $tfmCheck.Ok) {
+            Write-LtFailSummary -Mode $Mode -Reason $tfmCheck.Reason -ResultsPath ''
+            return $outcome
+        }
+        $outcome.NormalizedTfm = $tfmCheck.Normalized
+    }
 
     if ($CheckExplicit) {
         $problem = Test-LtExplicitLayout -SourceRoot $SourceRoot
@@ -1001,15 +1096,29 @@ function Invoke-LtPrepare {
     return $outcome
 }
 
-# Runs the standard unit suite in the container (the image default command). Returns Status (PASS, FAIL, or ERROR), Reason,
-# and ResultFiles (the result files directly in the results directory, counted for PASS).
+# Runs the standard unit suite in the container with a script-owned command that matches the image default CMD when no
+# filter is set. Returns Status (PASS, FAIL, or ERROR), Reason, and ResultFiles (the result files directly in the results
+# directory, counted for PASS).
 function Invoke-LtUnitSegment {
-    param([string]$ResultsPath)
+    param([string]$ResultsPath, [string]$Tfm, [string]$TestFilter)
 
     $segment = [pscustomobject]@{ Status = 'PASS'; Reason = ''; ResultFiles = 0 }
-    Write-LtOut 'linuxtest: running unit tests in the container (Release, all test TFMs, Explicit tests excluded) ...'
-    $runArguments = @('run', '--rm', '--mount',
-        ('type=bind,source=' + $ResultsPath + ',target=' + $script:LtContainerResultsPath), $script:LtImageName)
+    Write-LtOut (Get-LtUnitStartLine -Tfm $Tfm -TestFilter $TestFilter)
+    $runArguments = @(
+        'run', '--rm',
+        '--mount', ('type=volume,source=' + $script:LtNugetVolumeName + ',target=' + $script:LtNugetPackagesPath),
+        '-e', ('NUGET_PACKAGES=' + $script:LtNugetPackagesPath),
+        '--mount', ('type=bind,source=' + $ResultsPath + ',target=' + $script:LtContainerResultsPath),
+        $script:LtImageName,
+        'dotnet', 'test', 'KZDev.PerfUtils.slnx', '-c', 'Release', '--no-build',
+        '--logger', 'xunit;LogFileName={assembly}.{framework}.results.xml',
+        '--results-directory', $script:LtContainerResultsPath)
+    if (-not [string]::IsNullOrEmpty($Tfm)) {
+        $runArguments += @('--framework', $Tfm)
+    }
+    if (-not [string]::IsNullOrEmpty($TestFilter)) {
+        $runArguments += @('--filter', $TestFilter)
+    }
     $exitCode = Invoke-LtDocker -Arguments $runArguments
     if (($exitCode -ge 125) -and ($exitCode -le 127)) {
         $segment.Status = 'ERROR'
@@ -1036,13 +1145,22 @@ function Invoke-LtUnitSegment {
 # Runs the Explicit tests of one project in its own container through the in-image helper. Returns Status (PASS, FAIL, or
 # ERROR), Reason, and ResultFiles (the project's result files in the explicit results folder, counted for PASS).
 function Invoke-LtExplicitSegment {
-    param([string]$ResultsPath, [string]$Project)
+    param([string]$ResultsPath, [string]$Project, [string]$Tfm, [string]$TestFilter)
 
     $segment = [pscustomobject]@{ Status = 'PASS'; Reason = ''; ResultFiles = 0 }
     Write-LtOut ('linuxtest: running Explicit tests for ' + $Project + ' in the container (serialized, TestMode=Explicit) ...')
-    $runArguments = @('run', '--rm', '--mount',
-        ('type=bind,source=' + $ResultsPath + ',target=' + $script:LtContainerResultsPath), $script:LtImageName,
-        'bash', $script:LtContainerExplicitHelperPath, $Project)
+    $runArguments = @(
+        'run', '--rm',
+        '--mount', ('type=volume,source=' + $script:LtNugetVolumeName + ',target=' + $script:LtNugetPackagesPath),
+        '-e', ('NUGET_PACKAGES=' + $script:LtNugetPackagesPath),
+        '--mount', ('type=bind,source=' + $ResultsPath + ',target=' + $script:LtContainerResultsPath))
+    if (-not [string]::IsNullOrEmpty($Tfm)) {
+        $runArguments += @('-e', ('LINUXTEST_TFM=' + $Tfm))
+    }
+    if (-not [string]::IsNullOrEmpty($TestFilter)) {
+        $runArguments += @('-e', ('LINUXTEST_TEST_FILTER=' + $TestFilter))
+    }
+    $runArguments += @($script:LtImageName, 'bash', $script:LtContainerExplicitHelperPath, $Project)
     $exitCode = Invoke-LtDocker -Arguments $runArguments
     if (($exitCode -ge 125) -and ($exitCode -le 127)) {
         $segment.Status = 'ERROR'
@@ -1072,15 +1190,15 @@ function Invoke-LtExplicitSegment {
 }
 
 function Invoke-LtUnit {
-    param([string]$SourceRoot, [string]$ResultsDir)
+    param([string]$SourceRoot, [string]$ResultsDir, [string]$Tfm, [string]$TestFilter)
 
-    $prepared = Invoke-LtPrepare -Mode 'unit' -SourceRoot $SourceRoot -ResultsDir $ResultsDir -CheckExplicit $false
+    $prepared = Invoke-LtPrepare -Mode 'unit' -SourceRoot $SourceRoot -ResultsDir $ResultsDir -CheckExplicit $false -Tfm $Tfm
     if (-not $prepared.Ok) {
         return 2
     }
     $resultsPath = $prepared.ResultsPath
 
-    $segment = Invoke-LtUnitSegment -ResultsPath $resultsPath
+    $segment = Invoke-LtUnitSegment -ResultsPath $resultsPath -Tfm $prepared.NormalizedTfm -TestFilter $TestFilter
     if ($segment.Status -eq 'ERROR') {
         Write-LtFailSummary -Mode 'unit' -Reason $segment.Reason -ResultsPath $resultsPath
         return 2
@@ -1103,13 +1221,14 @@ function Format-LtElapsed {
 # runs even when an earlier one fails. Exit code: 2 when any segment could not be tested (or a step before the first
 # segment failed), else 1 when any segment failed, else 0.
 function Invoke-LtAll {
-    param([string]$SourceRoot, [string]$ResultsDir)
+    param([string]$SourceRoot, [string]$ResultsDir, [string]$Tfm, [string]$TestFilter)
 
-    $prepared = Invoke-LtPrepare -Mode 'all' -SourceRoot $SourceRoot -ResultsDir $ResultsDir -CheckExplicit $true
+    $prepared = Invoke-LtPrepare -Mode 'all' -SourceRoot $SourceRoot -ResultsDir $ResultsDir -CheckExplicit $true -Tfm $Tfm
     if (-not $prepared.Ok) {
         return 2
     }
     $resultsPath = $prepared.ResultsPath
+    $normalizedTfm = $prepared.NormalizedTfm
 
     $names = @('unit') + @($script:LtExplicitProjects)
     $total = $names.Count
@@ -1125,10 +1244,11 @@ function Invoke-LtAll {
 
         $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         if ($index -eq 0) {
-            $segment = Invoke-LtUnitSegment -ResultsPath $resultsPath
+            $segment = Invoke-LtUnitSegment -ResultsPath $resultsPath -Tfm $normalizedTfm -TestFilter $TestFilter
         }
         else {
-            $segment = Invoke-LtExplicitSegment -ResultsPath $resultsPath -Project $name
+            $segment = Invoke-LtExplicitSegment -ResultsPath $resultsPath -Project $name -Tfm $normalizedTfm `
+                -TestFilter $TestFilter
         }
         $stopwatch.Stop()
         $elapsed = Format-LtElapsed -Elapsed $stopwatch.Elapsed
@@ -1195,6 +1315,8 @@ function Invoke-LtAll {
 }
 
 function Invoke-LtClean {
+    param([bool]$RemoveNugetVolume)
+
     Write-LtOut 'linuxtest clean'
 
     $docker = Test-LtDockerPreflight
@@ -1227,18 +1349,46 @@ function Invoke-LtClean {
             -Reason ('could not query the image (docker image ls exit code ' + $image.ExitCode + ')')
         return 2
     }
-    if ($image.StdOut.Trim().Length -eq 0) {
-        Write-LtOut ("linuxtest: PASS (clean) - image '" + $script:LtImageName + "' not found; nothing to remove")
+    $imageAbsent = $image.StdOut.Trim().Length -eq 0
+    if (-not $imageAbsent) {
+        $exitCode = Invoke-LtDocker -Arguments @('rmi', $script:LtImageName)
+        if ($exitCode -ne 0) {
+            Write-LtFailSummary -Mode 'clean' -ResultsPath '' `
+                -Reason ('could not remove the image (docker rmi exit code ' + $exitCode + ')')
+            return 2
+        }
+    }
+
+    if (-not $RemoveNugetVolume) {
+        if ($imageAbsent) {
+            Write-LtOut ("linuxtest: PASS (clean) - image '" + $script:LtImageName + "' not found; nothing to remove")
+        }
+        else {
+            Write-LtOut ("linuxtest: PASS (clean) - image '" + $script:LtImageName + "' removed")
+        }
         return 0
     }
 
-    $exitCode = Invoke-LtDocker -Arguments @('rmi', $script:LtImageName)
-    if ($exitCode -ne 0) {
-        Write-LtFailSummary -Mode 'clean' -ResultsPath '' `
-            -Reason ('could not remove the image (docker rmi exit code ' + $exitCode + ')')
-        return 2
+    $volumeInspect = Invoke-LtDockerCapture -Arguments @('volume', 'inspect', $script:LtNugetVolumeName)
+    $volumeAbsent = (-not $volumeInspect.Started) -or ($volumeInspect.ExitCode -ne 0)
+    if (-not $volumeAbsent) {
+        $volumeExit = Invoke-LtDocker -Arguments @('volume', 'rm', $script:LtNugetVolumeName)
+        if ($volumeExit -ne 0) {
+            Write-LtFailSummary -Mode 'clean' -ResultsPath '' `
+                -Reason ('could not remove the NuGet volume (docker volume rm exit code ' + $volumeExit + ')')
+            return 2
+        }
     }
-    Write-LtOut ("linuxtest: PASS (clean) - image '" + $script:LtImageName + "' removed")
+
+    $imageText = "image '" + $script:LtImageName + "' removed"
+    if ($imageAbsent) {
+        $imageText = "image '" + $script:LtImageName + "' not found; nothing to remove"
+    }
+    $volumeText = "NuGet volume '" + $script:LtNugetVolumeName + "' removed"
+    if ($volumeAbsent) {
+        $volumeText = "NuGet volume '" + $script:LtNugetVolumeName + "' not found; nothing to remove"
+    }
+    Write-LtOut ('linuxtest: PASS (clean) - ' + $imageText + '; ' + $volumeText)
     return 0
 }
 
@@ -1270,17 +1420,38 @@ function Invoke-LtMain {
         return 2
     }
 
+    if (($parsed.Mode -eq 'clean') -and ($null -ne $parsed.FirstCleanFilterSpelling)) {
+        Write-LtErr ("linuxtest: error: option '" + $parsed.FirstCleanFilterSpelling + "' cannot be used with 'clean'.")
+        foreach ($line in (Get-LtUsageLines)) {
+            Write-LtErr $line
+        }
+        return 2
+    }
+    if ((($parsed.Mode -eq 'unit') -or ($parsed.Mode -eq 'all')) -and $parsed.RemoveNugetVolume) {
+        $spelling = $parsed.RemoveNugetVolumeSpelling
+        if ([string]::IsNullOrEmpty($spelling)) {
+            $spelling = '-RemoveNugetVolume'
+        }
+        Write-LtErr ("linuxtest: error: option '" + $spelling + "' cannot be used with '" + $parsed.Mode + "'.")
+        foreach ($line in (Get-LtUsageLines)) {
+            Write-LtErr $line
+        }
+        return 2
+    }
+
     $sourceRoot = Get-LtSourceRoot
     if ($parsed.Mode -eq 'check') {
         return (Invoke-LtCheck -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir)
     }
     if ($parsed.Mode -eq 'unit') {
-        return (Invoke-LtUnit -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir)
+        return (Invoke-LtUnit -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir -Tfm $parsed.Tfm `
+            -TestFilter $parsed.TestFilter)
     }
     if ($parsed.Mode -eq 'all') {
-        return (Invoke-LtAll -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir)
+        return (Invoke-LtAll -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir -Tfm $parsed.Tfm `
+            -TestFilter $parsed.TestFilter)
     }
-    return (Invoke-LtClean)
+    return (Invoke-LtClean -RemoveNugetVolume $parsed.RemoveNugetVolume)
 }
 
 #endregion
