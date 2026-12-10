@@ -8,13 +8,15 @@
 #   unit    Run the standard test suite in the Linux container (default): verify the setup, build the image, verify the
 #           SDK and runtimes inside it, run the suite with the results directory and the NuGet cache volume mounted, and
 #           print a PASS or FAIL summary. Explicit tests are not run. --tfm limits the run to one test target framework.
-#           --test-filter is passed to --filter and still does not execute Explicit tests.
+#           --test-filter is passed to --filter and still does not execute Explicit tests. --coverage collects Cobertura
+#           XML under the results tree.
 #   all     Run the unit suite as 'unit' does, then the Explicit stress tests (TestMode=Explicit) of the five CI projects,
 #           one project per container, serialized, in the CI invocation shape. Every segment runs even when an earlier
 #           one fails. Explicit results are written to <results>/explicit. Prints one result line per segment and a PASS
 #           or FAIL summary (exit 2 when any segment could not be tested, else 1 when any segment failed). Expect a long
 #           run time. --tfm applies to the unit segment and every Explicit project. --test-filter applies to the unit
-#           segment as --filter and to Explicit projects as (TestMode=Explicit)&(<expression>).
+#           segment as --filter and to Explicit projects as (TestMode=Explicit)&(<expression>). --coverage collects
+#           Cobertura XML for the unit segment only; Explicit runs stay coverage-off.
 #   check   Verify the setup without building or running tests: derive the SDK line and runtime channels from the
 #           target frameworks, verify Source/global.json is on that SDK line, verify Docker is reachable in Linux
 #           containers mode, and verify the results directory can be used.
@@ -28,7 +30,8 @@
 #   --tfm <tfm>               Limit unit and all runs to one derived test target framework (for example net8.0).
 #   --test-filter <expr>      Restrict unit tests with a --filter expression. With all, Explicit projects combine it
 #                             with TestMode=Explicit.
-#   --coverage                Collect coverage (reserved for a later phase; rejected by unit, all, and clean).
+#   --coverage                Collect Cobertura coverage for unit and the all unit segment (default off). Explicit runs
+#                             stay coverage-off. Cannot be used with clean.
 #   --remove-nuget-volume     With 'clean', also remove the NuGet cache volume perfutils-linux-nuget.
 #   -h, --help                Show usage and exit 0.
 #
@@ -59,6 +62,9 @@ LT_EXPLICIT_HELPER_NAME='linuxtest-explicit.sh'
 LT_CONTAINER_EXPLICIT_HELPER_PATH='/app/linuxtest-explicit.sh'
 LT_EXPLICIT_RESULTS_FOLDER='explicit'
 LT_EXPLICIT_RUNNER_OVERLAY_PATH='Tst/xunit.runner.explicit.json'
+LT_CONTAINER_CHOWN_HELPER_PATH='/app/linuxtest-chown.sh'
+LT_COVERAGE_COLLECT_ARGUMENT='XPlat Code Coverage;Format=cobertura'
+LT_COVERAGE_FILE_SUFFIX='.cobertura.xml'
 LT_PROBLEMS=0
 LT_TMP_FILES=""
 
@@ -87,7 +93,8 @@ Options:
   --tfm <tfm>              Limit unit and all runs to one test target framework (for example net8.0).
   --test-filter <expr>     Restrict unit tests with a --filter expression. With all, Explicit projects keep
                            TestMode=Explicit and combine the expression as (TestMode=Explicit)&(<expression>).
-  --coverage               Collect coverage (reserved).
+  --coverage               Collect Cobertura coverage for unit and the all unit segment (default off).
+                           Explicit runs stay coverage-off. Cannot be used with clean.
   --remove-nuget-volume    With clean, also remove the NuGet cache volume perfutils-linux-nuget.
   -h, --help               Show this help and exit 0.
 
@@ -200,10 +207,11 @@ LT_TEST_FILTER_SPECIFIED=0
 LT_TFM_SPELLING=""
 LT_TEST_FILTER_SPELLING=""
 LT_REMOVE_NUGET_VOLUME_SPELLING=""
+LT_COVERAGE_SPELLING=""
 LT_FIRST_CLEAN_FILTER_SPELLING=""
 LT_TFM_NORMALIZED=""
 
-# Records the spelling of the first unimplemented option seen (rejected by unit, all, and clean until implemented).
+# Records the spelling of the first unimplemented option seen. No option remains unimplemented after coverage is wired.
 lt_note_reserved() {
     if [ -z "$LT_FIRST_RESERVED" ]; then
         LT_FIRST_RESERVED="$1"
@@ -291,7 +299,12 @@ lt_parse_args() {
                 esac
                 ;;
             --coverage)
-                lt_note_reserved "$arg"
+                if [ -z "$LT_COVERAGE_SPELLING" ]; then
+                    LT_COVERAGE_SPELLING="$arg"
+                fi
+                if [ -z "$LT_FIRST_CLEAN_FILTER_SPELLING" ]; then
+                    LT_FIRST_CLEAN_FILTER_SPELLING="$arg"
+                fi
                 LT_COVERAGE=1
                 ;;
             --remove-nuget-volume)
@@ -301,7 +314,12 @@ lt_parse_args() {
                 LT_REMOVE_NUGET_VOLUME=1
                 ;;
             --coverage=*)
-                lt_note_reserved "${arg%%=*}"
+                if [ -z "$LT_COVERAGE_SPELLING" ]; then
+                    LT_COVERAGE_SPELLING="${arg%%=*}"
+                fi
+                if [ -z "$LT_FIRST_CLEAN_FILTER_SPELLING" ]; then
+                    LT_FIRST_CLEAN_FILTER_SPELLING="${arg%%=*}"
+                fi
                 lt_set_first_error "option '$arg' does not take a value"
                 ;;
             --remove-nuget-volume=*)
@@ -894,8 +912,12 @@ lt_validate_tfm() {
 
 # Prints the unit-segment start line. Unfiltered wording stays comparable with earlier phases.
 lt_unit_start_line() {
-    local tfm="$1" test_filter="$2" tfm_text text
+    local tfm="$1" test_filter="$2" coverage="$3" tfm_text text
     if [ -z "$tfm" ] && [ -z "$test_filter" ]; then
+        if [ "$coverage" -eq 1 ]; then
+            printf '%s' "linuxtest: running unit tests in the container (Release, all test TFMs, Explicit tests excluded, coverage: Cobertura) ..."
+            return 0
+        fi
         printf '%s' "linuxtest: running unit tests in the container (Release, all test TFMs, Explicit tests excluded) ..."
         return 0
     fi
@@ -907,7 +929,82 @@ lt_unit_start_line() {
     if [ -n "$test_filter" ]; then
         text="${text}, filter: ${test_filter}"
     fi
+    if [ "$coverage" -eq 1 ]; then
+        text="${text}, coverage: Cobertura"
+    fi
     printf '%s' "${text}) ..."
+}
+
+# Removes prior Cobertura artifacts so the coverage evidence check refers to this run. Leaves unit XML and explicit/.
+lt_remove_prior_coverage() {
+    local results_path="$1" file directory nested found
+    if [ ! -d "$results_path" ]; then
+        return 0
+    fi
+    while IFS= read -r file; do
+        [ -z "$file" ] && continue
+        rm -f "$file"
+    done < <(find "$results_path" -maxdepth 1 -type f -name "*${LT_COVERAGE_FILE_SUFFIX}")
+    while IFS= read -r directory; do
+        [ -z "$directory" ] && continue
+        if [ "$(basename "$directory")" = "$LT_EXPLICIT_RESULTS_FOLDER" ]; then
+            continue
+        fi
+        found=0
+        while IFS= read -r nested; do
+            [ -z "$nested" ] && continue
+            found=1
+            break
+        done < <(find "$directory" -type f -name "*${LT_COVERAGE_FILE_SUFFIX}")
+        if [ "$found" -eq 1 ]; then
+            rm -rf "$directory"
+        fi
+    done < <(find "$results_path" -mindepth 1 -maxdepth 1 -type d)
+}
+
+# Prints Cobertura files under the results tree, excluding anything under explicit/. Argument: results-path.
+lt_coverage_files() {
+    local results_path="$1" file
+    if [ ! -d "$results_path" ]; then
+        return 0
+    fi
+    while IFS= read -r file; do
+        [ -z "$file" ] && continue
+        case "$file" in
+            "${results_path}/${LT_EXPLICIT_RESULTS_FOLDER}" | "${results_path}/${LT_EXPLICIT_RESULTS_FOLDER}/"*) continue ;;
+        esac
+        printf '%s\n' "$file"
+    done < <(find "$results_path" -type f -name "*${LT_COVERAGE_FILE_SUFFIX}")
+}
+
+# Applies host-friendly ownership of the bind-mounted results tree to the invoking uid:gid. Returns 0 on success.
+lt_apply_results_ownership() {
+    local results_path="$1" uid gid rc
+    uid="$(id -u)"
+    gid="$(id -g)"
+    docker run --rm --mount "type=bind,source=${results_path},target=${LT_CONTAINER_RESULTS_PATH}" \
+        -e "LINUXTEST_HOST_UID=${uid}" -e "LINUXTEST_HOST_GID=${gid}" \
+        "$LT_IMAGE_NAME" bash "$LT_CONTAINER_CHOWN_HELPER_PATH"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Applies results ownership after a segment outcome is known. A passing segment becomes ERROR when ownership fails;
+# a failed or errored segment keeps its status and prints a warning.
+lt_apply_ownership_to_segment() {
+    local results_path="$1"
+    if lt_apply_results_ownership "$results_path"; then
+        return 0
+    fi
+    if [ "$LT_SEG_STATUS" = "PASS" ]; then
+        LT_SEG_STATUS="ERROR"
+        LT_SEG_REASON="could not set results ownership"
+        return 0
+    fi
+    lt_out "linuxtest: warning: could not set results ownership"
 }
 
 # Shared prepare sequence of the run modes: guard sequence, optional Explicit file preflight, TFM filter validation,
@@ -984,13 +1081,16 @@ LT_SEG_FILES=0
 # Runs the standard unit suite in the container with a script-owned command that matches the image default CMD when no
 # filter is set. Argument: results-path.
 lt_unit_segment() {
-    local results_path="$1" rc count
+    local results_path="$1" rc count coverage_count
     local -a run_args=()
     LT_SEG_STATUS="PASS"
     LT_SEG_REASON=""
     LT_SEG_FILES=0
 
-    lt_out "$(lt_unit_start_line "$LT_TFM_NORMALIZED" "$LT_TEST_FILTER")"
+    if [ "$LT_COVERAGE" -eq 1 ]; then
+        lt_remove_prior_coverage "$results_path"
+    fi
+    lt_out "$(lt_unit_start_line "$LT_TFM_NORMALIZED" "$LT_TEST_FILTER" "$LT_COVERAGE")"
     run_args=(run --rm
         --mount "type=volume,source=${LT_NUGET_VOLUME_NAME},target=${LT_NUGET_PACKAGES_PATH}"
         -e "NUGET_PACKAGES=${LT_NUGET_PACKAGES_PATH}"
@@ -1005,16 +1105,21 @@ lt_unit_segment() {
     if [ -n "$LT_TEST_FILTER" ]; then
         run_args+=(--filter "$LT_TEST_FILTER")
     fi
+    if [ "$LT_COVERAGE" -eq 1 ]; then
+        run_args+=(--collect "$LT_COVERAGE_COLLECT_ARGUMENT")
+    fi
     docker "${run_args[@]}"
     rc=$?
     if [ "$rc" -ge 125 ] && [ "$rc" -le 127 ]; then
         LT_SEG_STATUS="ERROR"
         LT_SEG_REASON="container could not run the test command (docker run exit code ${rc})"
+        lt_apply_ownership_to_segment "$results_path"
         return 0
     fi
     if [ "$rc" -ne 0 ]; then
         LT_SEG_STATUS="FAIL"
         LT_SEG_REASON="tests failed (container exit code ${rc})"
+        lt_apply_ownership_to_segment "$results_path"
         return 0
     fi
 
@@ -1022,9 +1127,20 @@ lt_unit_segment() {
     if [ "$count" -eq 0 ]; then
         LT_SEG_STATUS="ERROR"
         LT_SEG_REASON="no test result files were produced"
+        lt_apply_ownership_to_segment "$results_path"
         return 0
     fi
     LT_SEG_FILES="$count"
+    if [ "$LT_COVERAGE" -eq 1 ]; then
+        coverage_count=$(($(lt_coverage_files "$results_path" | wc -l)))
+        if [ "$coverage_count" -eq 0 ]; then
+            LT_SEG_STATUS="ERROR"
+            LT_SEG_REASON="no coverage files were produced"
+            lt_apply_ownership_to_segment "$results_path"
+            return 0
+        fi
+    fi
+    lt_apply_ownership_to_segment "$results_path"
 }
 
 # Runs the Explicit tests of one project in its own container through the in-image helper. Arguments: results-path,
@@ -1053,11 +1169,13 @@ lt_explicit_segment() {
     if [ "$rc" -ge 125 ] && [ "$rc" -le 127 ]; then
         LT_SEG_STATUS="ERROR"
         LT_SEG_REASON="explicit runner could not run or could not show executed tests (docker run exit code ${rc})"
+        lt_apply_ownership_to_segment "$results_path"
         return 0
     fi
     if [ "$rc" -ne 0 ]; then
         LT_SEG_STATUS="FAIL"
         LT_SEG_REASON="tests failed (container exit code ${rc})"
+        lt_apply_ownership_to_segment "$results_path"
         return 0
     fi
 
@@ -1069,9 +1187,11 @@ lt_explicit_segment() {
     if [ "$count" -eq 0 ]; then
         LT_SEG_STATUS="ERROR"
         LT_SEG_REASON="no test result files were produced"
+        lt_apply_ownership_to_segment "$results_path"
         return 0
     fi
     LT_SEG_FILES="$count"
+    lt_apply_ownership_to_segment "$results_path"
 }
 
 lt_run_unit() {

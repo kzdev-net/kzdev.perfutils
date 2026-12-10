@@ -11,13 +11,15 @@
             verify the SDK and runtimes inside it, run the suite with the results directory and the NuGet cache
             volume mounted, and print a PASS or FAIL summary. Explicit tests are not run. -Tfm limits the run to
             one test target framework. -TestFilter is passed to --filter and still does not execute Explicit tests.
+            -Coverage collects Cobertura XML under the results tree.
     all     Run the unit suite as 'unit' does, then the Explicit stress tests (TestMode=Explicit) of the five CI
             projects, one project per container, serialized, in the CI invocation shape. Every segment runs even
             when an earlier one fails. Explicit results are written to <results>/explicit. Prints one result line
             per segment and a PASS or FAIL summary (exit 2 when any segment could not be tested, else 1 when any
             segment failed). Expect a long run time. -Tfm applies to the unit segment and every Explicit project.
             -TestFilter applies to the unit segment as --filter and to Explicit projects as
-            (TestMode=Explicit)&(<expression>).
+            (TestMode=Explicit)&(<expression>). -Coverage collects Cobertura XML for the unit segment only;
+            Explicit runs stay coverage-off.
     check   Verify the setup without building or running tests: derive the SDK line and runtime channels from
             the target frameworks, verify Source/global.json is on that SDK line, verify Docker is reachable in
             Linux containers mode, and verify the results directory can be used.
@@ -31,7 +33,8 @@
     -Tfm <tfm>           Limit unit and all runs to one derived test target framework (for example net8.0).
     -TestFilter <expr>   Restrict unit tests with a --filter expression. With all, Explicit projects combine it
                          with TestMode=Explicit.
-    -Coverage            Collect coverage (reserved for a later phase; rejected by unit, all, and clean).
+    -Coverage            Collect Cobertura coverage for unit and the all unit segment (default off). Explicit runs
+                         stay coverage-off. Cannot be used with clean.
     -RemoveNugetVolume   With 'clean', also remove the NuGet cache volume perfutils-linux-nuget.
     -Help                Show usage and exit 0.
 
@@ -70,6 +73,9 @@ $script:LtExplicitHelperName = 'linuxtest-explicit.sh'
 $script:LtContainerExplicitHelperPath = '/app/linuxtest-explicit.sh'
 $script:LtExplicitResultsFolder = 'explicit'
 $script:LtExplicitRunnerOverlayPath = 'Tst/xunit.runner.explicit.json'
+$script:LtContainerChownHelperPath = '/app/linuxtest-chown.sh'
+$script:LtCoverageCollectArgument = 'XPlat Code Coverage;Format=cobertura'
+$script:LtCoverageFileSuffix = '.cobertura.xml'
 
 #region Output helpers
 
@@ -98,7 +104,8 @@ function Get-LtUsageLines {
         '  -Tfm <tfm>           Limit unit and all runs to one test target framework (for example net8.0).',
         '  -TestFilter <expr>   Restrict unit tests with a --filter expression. With all, Explicit projects keep',
         '                       TestMode=Explicit and combine the expression as (TestMode=Explicit)&(<expression>).',
-        '  -Coverage            Collect coverage (reserved).',
+        '  -Coverage            Collect Cobertura coverage for unit and the all unit segment (default off).',
+        '                       Explicit runs stay coverage-off. Cannot be used with clean.',
         '  -RemoveNugetVolume   With clean, also remove the NuGet cache volume perfutils-linux-nuget.',
         '  -Help                Show this help and exit 0.',
         '',
@@ -167,9 +174,10 @@ function ConvertFrom-LtArguments {
         TfmSpelling                = $null
         TestFilterSpelling         = $null
         RemoveNugetVolumeSpelling  = $null
+        CoverageSpelling           = $null
         FirstCleanFilterSpelling   = $null
     }
-    $reservedKeys = @('Coverage')
+    $reservedKeys = @()
     $valueOptions = @{ 'resultsdir' = 'ResultsDir'; 'tfm' = 'Tfm'; 'testfilter' = 'TestFilter' }
     $flagOptions = @{ 'coverage' = 'Coverage'; 'removenugetvolume' = 'RemoveNugetVolume'; 'help' = 'Help'; 'h' = 'Help' }
 
@@ -252,6 +260,14 @@ function ConvertFrom-LtArguments {
             if ($key -eq 'RemoveNugetVolume') {
                 if ($null -eq $parsed.RemoveNugetVolumeSpelling) {
                     $parsed.RemoveNugetVolumeSpelling = '-' + $body
+                }
+            }
+            if ($key -eq 'Coverage') {
+                if ($null -eq $parsed.CoverageSpelling) {
+                    $parsed.CoverageSpelling = '-' + $body
+                }
+                if ($null -eq $parsed.FirstCleanFilterSpelling) {
+                    $parsed.FirstCleanFilterSpelling = '-' + $body
                 }
             }
             if ($null -ne $inline) {
@@ -1009,9 +1025,12 @@ function Test-LtTfmFilter {
 
 # Returns the unit-segment start line. Unfiltered wording stays comparable with earlier phases.
 function Get-LtUnitStartLine {
-    param([string]$Tfm, [string]$TestFilter)
+    param([string]$Tfm, [string]$TestFilter, [bool]$Coverage)
 
     if ([string]::IsNullOrEmpty($Tfm) -and [string]::IsNullOrEmpty($TestFilter)) {
+        if ($Coverage) {
+            return 'linuxtest: running unit tests in the container (Release, all test TFMs, Explicit tests excluded, coverage: Cobertura) ...'
+        }
         return 'linuxtest: running unit tests in the container (Release, all test TFMs, Explicit tests excluded) ...'
     }
     $tfmText = 'all test TFMs'
@@ -1022,7 +1041,139 @@ function Get-LtUnitStartLine {
     if (-not [string]::IsNullOrEmpty($TestFilter)) {
         $text += ', filter: ' + $TestFilter
     }
+    if ($Coverage) {
+        $text += ', coverage: Cobertura'
+    }
     return $text + ') ...'
+}
+
+# Returns $true when this PowerShell process is running on Windows, where Docker Desktop presents bind-mounted
+# results to the Windows user and Unix ownership is not applied.
+function Test-LtWindowsHost {
+    return ($env:OS -eq 'Windows_NT')
+}
+
+# Returns $true when the file name ends with the Cobertura coverage suffix.
+function Test-LtCoverageFileName {
+    param([string]$Name)
+    return $Name.EndsWith($script:LtCoverageFileSuffix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# Returns $true when the path is the explicit results folder or a file under it.
+function Test-LtPathUnderExplicitResults {
+    param([string]$ResultsPath, [string]$CandidatePath)
+
+    $explicitRoot = [System.IO.Path]::GetFullPath((Join-Path $ResultsPath $script:LtExplicitResultsFolder))
+    $full = [System.IO.Path]::GetFullPath($CandidatePath)
+    if ($full.Equals($explicitRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    $prefix = $explicitRoot.TrimEnd([char]'\', [char]'/') + [System.IO.Path]::DirectorySeparatorChar
+    $altPrefix = $explicitRoot.TrimEnd([char]'\', [char]'/') + [char]'/'
+    if ($full.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    return $full.StartsWith($altPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# Removes prior Cobertura artifacts so the coverage evidence check refers to this run. Leaves unit XML and explicit/.
+function Remove-LtPriorCoverageArtifacts {
+    param([string]$ResultsPath)
+
+    if (-not [System.IO.Directory]::Exists($ResultsPath)) {
+        return
+    }
+    foreach ($file in [System.IO.Directory]::GetFiles($ResultsPath)) {
+        if (Test-LtCoverageFileName -Name ([System.IO.Path]::GetFileName($file))) {
+            [System.IO.File]::Delete($file)
+        }
+    }
+    foreach ($directory in [System.IO.Directory]::GetDirectories($ResultsPath)) {
+        $directoryName = [System.IO.Path]::GetFileName($directory)
+        if ($directoryName.Equals($script:LtExplicitResultsFolder, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        $containsCoverage = $false
+        foreach ($nested in [System.IO.Directory]::GetFiles($directory, '*' + $script:LtCoverageFileSuffix,
+            [System.IO.SearchOption]::AllDirectories)) {
+            if (Test-LtCoverageFileName -Name ([System.IO.Path]::GetFileName($nested))) {
+                $containsCoverage = $true
+                break
+            }
+        }
+        if ($containsCoverage) {
+            [System.IO.Directory]::Delete($directory, $true)
+        }
+    }
+}
+
+# Returns Cobertura files under the results tree, excluding anything under explicit/.
+function Get-LtCoverageFiles {
+    param([string]$ResultsPath)
+
+    $found = New-Object System.Collections.Generic.List[string]
+    if (-not [System.IO.Directory]::Exists($ResultsPath)) {
+        return @()
+    }
+    foreach ($file in [System.IO.Directory]::GetFiles($ResultsPath, '*' + $script:LtCoverageFileSuffix,
+        [System.IO.SearchOption]::AllDirectories)) {
+        if (-not (Test-LtCoverageFileName -Name ([System.IO.Path]::GetFileName($file)))) {
+            continue
+        }
+        if (Test-LtPathUnderExplicitResults -ResultsPath $ResultsPath -CandidatePath $file) {
+            continue
+        }
+        $found.Add($file)
+    }
+    return $found.ToArray()
+}
+
+# Applies host-friendly ownership of the bind-mounted results tree. Windows hosts skip the chown helper.
+# Returns $true when ownership is usable (or skipped on Windows); otherwise $false.
+function Invoke-LtResultsOwnership {
+    param([string]$ResultsPath)
+
+    if (Test-LtWindowsHost) {
+        return $true
+    }
+    $uidText = ''
+    $gidText = ''
+    try {
+        $uidText = [string](& id -u)
+        $gidText = [string](& id -g)
+    }
+    catch {
+        return $false
+    }
+    $uidText = $uidText.Trim()
+    $gidText = $gidText.Trim()
+    if (($uidText -notmatch '^[0-9]+$') -or ($gidText -notmatch '^[0-9]+$')) {
+        return $false
+    }
+    $chownArguments = @(
+        'run', '--rm',
+        '--mount', ('type=bind,source=' + $ResultsPath + ',target=' + $script:LtContainerResultsPath),
+        '-e', ('LINUXTEST_HOST_UID=' + $uidText),
+        '-e', ('LINUXTEST_HOST_GID=' + $gidText),
+        $script:LtImageName, 'bash', $script:LtContainerChownHelperPath)
+    $exitCode = Invoke-LtDocker -Arguments $chownArguments
+    return ($exitCode -eq 0)
+}
+
+# Applies results ownership after a segment outcome is known. A passing segment becomes ERROR when ownership fails;
+# a failed or errored segment keeps its status and prints a warning.
+function Update-LtSegmentOwnership {
+    param([object]$Segment, [string]$ResultsPath)
+
+    if (Invoke-LtResultsOwnership -ResultsPath $ResultsPath) {
+        return
+    }
+    if ($Segment.Status -eq 'PASS') {
+        $Segment.Status = 'ERROR'
+        $Segment.Reason = 'could not set results ownership'
+        return
+    }
+    Write-LtOut 'linuxtest: warning: could not set results ownership'
 }
 
 # Shared prepare sequence of the run modes: guard sequence, optional Explicit file preflight, TFM filter validation,
@@ -1100,10 +1251,13 @@ function Invoke-LtPrepare {
 # filter is set. Returns Status (PASS, FAIL, or ERROR), Reason, and ResultFiles (the result files directly in the results
 # directory, counted for PASS).
 function Invoke-LtUnitSegment {
-    param([string]$ResultsPath, [string]$Tfm, [string]$TestFilter)
+    param([string]$ResultsPath, [string]$Tfm, [string]$TestFilter, [bool]$Coverage)
 
     $segment = [pscustomobject]@{ Status = 'PASS'; Reason = ''; ResultFiles = 0 }
-    Write-LtOut (Get-LtUnitStartLine -Tfm $Tfm -TestFilter $TestFilter)
+    if ($Coverage) {
+        Remove-LtPriorCoverageArtifacts -ResultsPath $ResultsPath
+    }
+    Write-LtOut (Get-LtUnitStartLine -Tfm $Tfm -TestFilter $TestFilter -Coverage $Coverage)
     $runArguments = @(
         'run', '--rm',
         '--mount', ('type=volume,source=' + $script:LtNugetVolumeName + ',target=' + $script:LtNugetPackagesPath),
@@ -1119,15 +1273,20 @@ function Invoke-LtUnitSegment {
     if (-not [string]::IsNullOrEmpty($TestFilter)) {
         $runArguments += @('--filter', $TestFilter)
     }
+    if ($Coverage) {
+        $runArguments += @('--collect', $script:LtCoverageCollectArgument)
+    }
     $exitCode = Invoke-LtDocker -Arguments $runArguments
     if (($exitCode -ge 125) -and ($exitCode -le 127)) {
         $segment.Status = 'ERROR'
         $segment.Reason = 'container could not run the test command (docker run exit code ' + $exitCode + ')'
+        Update-LtSegmentOwnership -Segment $segment -ResultsPath $ResultsPath
         return $segment
     }
     if ($exitCode -ne 0) {
         $segment.Status = 'FAIL'
         $segment.Reason = 'tests failed (container exit code ' + $exitCode + ')'
+        Update-LtSegmentOwnership -Segment $segment -ResultsPath $ResultsPath
         return $segment
     }
 
@@ -1136,9 +1295,20 @@ function Invoke-LtUnitSegment {
     if ($resultFiles.Count -eq 0) {
         $segment.Status = 'ERROR'
         $segment.Reason = 'no test result files were produced'
+        Update-LtSegmentOwnership -Segment $segment -ResultsPath $ResultsPath
         return $segment
     }
     $segment.ResultFiles = $resultFiles.Count
+    if ($Coverage) {
+        $coverageFiles = @(Get-LtCoverageFiles -ResultsPath $ResultsPath)
+        if ($coverageFiles.Count -eq 0) {
+            $segment.Status = 'ERROR'
+            $segment.Reason = 'no coverage files were produced'
+            Update-LtSegmentOwnership -Segment $segment -ResultsPath $ResultsPath
+            return $segment
+        }
+    }
+    Update-LtSegmentOwnership -Segment $segment -ResultsPath $ResultsPath
     return $segment
 }
 
@@ -1166,11 +1336,13 @@ function Invoke-LtExplicitSegment {
         $segment.Status = 'ERROR'
         $segment.Reason = 'explicit runner could not run or could not show executed tests (docker run exit code ' +
             $exitCode + ')'
+        Update-LtSegmentOwnership -Segment $segment -ResultsPath $ResultsPath
         return $segment
     }
     if ($exitCode -ne 0) {
         $segment.Status = 'FAIL'
         $segment.Reason = 'tests failed (container exit code ' + $exitCode + ')'
+        Update-LtSegmentOwnership -Segment $segment -ResultsPath $ResultsPath
         return $segment
     }
 
@@ -1183,14 +1355,16 @@ function Invoke-LtExplicitSegment {
     if ($resultFiles.Count -eq 0) {
         $segment.Status = 'ERROR'
         $segment.Reason = 'no test result files were produced'
+        Update-LtSegmentOwnership -Segment $segment -ResultsPath $ResultsPath
         return $segment
     }
     $segment.ResultFiles = $resultFiles.Count
+    Update-LtSegmentOwnership -Segment $segment -ResultsPath $ResultsPath
     return $segment
 }
 
 function Invoke-LtUnit {
-    param([string]$SourceRoot, [string]$ResultsDir, [string]$Tfm, [string]$TestFilter)
+    param([string]$SourceRoot, [string]$ResultsDir, [string]$Tfm, [string]$TestFilter, [bool]$Coverage)
 
     $prepared = Invoke-LtPrepare -Mode 'unit' -SourceRoot $SourceRoot -ResultsDir $ResultsDir -CheckExplicit $false -Tfm $Tfm
     if (-not $prepared.Ok) {
@@ -1198,7 +1372,8 @@ function Invoke-LtUnit {
     }
     $resultsPath = $prepared.ResultsPath
 
-    $segment = Invoke-LtUnitSegment -ResultsPath $resultsPath -Tfm $prepared.NormalizedTfm -TestFilter $TestFilter
+    $segment = Invoke-LtUnitSegment -ResultsPath $resultsPath -Tfm $prepared.NormalizedTfm -TestFilter $TestFilter `
+        -Coverage $Coverage
     if ($segment.Status -eq 'ERROR') {
         Write-LtFailSummary -Mode 'unit' -Reason $segment.Reason -ResultsPath $resultsPath
         return 2
@@ -1221,7 +1396,7 @@ function Format-LtElapsed {
 # runs even when an earlier one fails. Exit code: 2 when any segment could not be tested (or a step before the first
 # segment failed), else 1 when any segment failed, else 0.
 function Invoke-LtAll {
-    param([string]$SourceRoot, [string]$ResultsDir, [string]$Tfm, [string]$TestFilter)
+    param([string]$SourceRoot, [string]$ResultsDir, [string]$Tfm, [string]$TestFilter, [bool]$Coverage)
 
     $prepared = Invoke-LtPrepare -Mode 'all' -SourceRoot $SourceRoot -ResultsDir $ResultsDir -CheckExplicit $true -Tfm $Tfm
     if (-not $prepared.Ok) {
@@ -1244,7 +1419,8 @@ function Invoke-LtAll {
 
         $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         if ($index -eq 0) {
-            $segment = Invoke-LtUnitSegment -ResultsPath $resultsPath -Tfm $normalizedTfm -TestFilter $TestFilter
+            $segment = Invoke-LtUnitSegment -ResultsPath $resultsPath -Tfm $normalizedTfm -TestFilter $TestFilter `
+                -Coverage $Coverage
         }
         else {
             $segment = Invoke-LtExplicitSegment -ResultsPath $resultsPath -Project $name -Tfm $normalizedTfm `
@@ -1445,11 +1621,11 @@ function Invoke-LtMain {
     }
     if ($parsed.Mode -eq 'unit') {
         return (Invoke-LtUnit -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir -Tfm $parsed.Tfm `
-            -TestFilter $parsed.TestFilter)
+            -TestFilter $parsed.TestFilter -Coverage $parsed.Coverage)
     }
     if ($parsed.Mode -eq 'all') {
         return (Invoke-LtAll -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir -Tfm $parsed.Tfm `
-            -TestFilter $parsed.TestFilter)
+            -TestFilter $parsed.TestFilter -Coverage $parsed.Coverage)
     }
     return (Invoke-LtClean -RemoveNugetVolume $parsed.RemoveNugetVolume)
 }
