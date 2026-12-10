@@ -17,7 +17,7 @@ dotnet_style_operator_placement_when_wrapping = beginning_of_line
 dotnet_style_coalesce_expression = true:suggestion
 dotnet_style_null_propagation = true:suggestion
 dotnet_style_prefer_is_null_check_over_reference_equality_method = true:suggestion
-dotnet_style_prefer_auto_properties = true:suggestion
+dotnet_style_prefer_auto_properties = true:silent
 dotnet_style_object_initializer = true:suggestion
 dotnet_style_collection_initializer = true:suggestion
 dotnet_style_prefer_simplified_boolean_expressions = true:suggestion
@@ -29,7 +29,7 @@ dotnet_style_prefer_inferred_anonymous_type_member_names = true:suggestion
 dotnet_style_prefer_compound_assignment = true:suggestion
 dotnet_style_prefer_simplified_interpolation = true:suggestion
 dotnet_style_prefer_collection_expression = when_types_loosely_match:suggestion
-dotnet_style_namespace_match_folder = true:suggestion
+dotnet_style_namespace_match_folder = false:suggestion
 dotnet_style_readonly_field = true:suggestion
 dotnet_style_predefined_type_for_locals_parameters_members = true:suggestion
 dotnet_style_predefined_type_for_member_access = true:suggestion
@@ -51,6 +51,7 @@ dotnet_style_qualification_for_event = false:suggestion
 
 # License header
 file_header_template = Copyright (c) Kevin Zehrer\nLicensed under the MIT License. See LICENSE file in the project root for full license information.
+
 
 # .NET Naming Styles
 dotnet_naming_style.lower_camel_case_underscore_tolerant_style.capitalization = camel_case
@@ -75,6 +76,11 @@ csharp_new_line_before_finally = true
 csharp_new_line_before_members_in_object_initializers = true
 csharp_new_line_before_members_in_anonymous_types = true
 csharp_new_line_between_query_expression_clauses = true
+
+# Wrapping preferences - prevent lines ending with open parenthesis
+# Line breaks should occur after commas, not before opening parentheses
+csharp_style_wrap_arguments = false:silent
+csharp_style_wrap_parameters = false:silent
 
 # Indentation preferences
 csharp_indent_block_contents = true
@@ -195,14 +201,14 @@ dotnet_naming_symbols.static_readonly_symbols.resharper_applicable_kinds = reado
 dotnet_naming_symbols.static_readonly_symbols.resharper_required_modifiers = static
 
 # Expression-bodied members
-csharp_style_expression_bodied_methods = true:silent
-csharp_style_expression_bodied_constructors = true:silent
-csharp_style_expression_bodied_operators = true:silent
+csharp_style_expression_bodied_methods = false:silent
+csharp_style_expression_bodied_constructors = false:silent
+csharp_style_expression_bodied_operators = false:silent
 csharp_style_expression_bodied_properties = true:silent
 csharp_style_expression_bodied_indexers = true:silent
 csharp_style_expression_bodied_accessors = true:silent
 csharp_style_expression_bodied_lambdas = true:silent
-csharp_style_expression_bodied_local_functions = true:silent
+csharp_style_expression_bodied_local_functions = false:silent
 
 # Pattern matching
 csharp_style_pattern_matching_over_is_with_cast_check = true:suggestion
@@ -242,11 +248,12 @@ csharp_space_between_method_declaration_name_and_open_parenthesis = true
 csharp_space_between_method_declaration_parameter_list_parentheses = false
 csharp_space_between_parentheses = false
 csharp_space_between_square_brackets = false
+csharp_space_between_braces = braces
 
 # C# Styles
 csharp_preserve_single_line_blocks = true:none
 csharp_preserve_single_line_statements = false:none
-csharp_using_directive_placement = outside_namespace:suggestion
+csharp_using_directive_placement = outside_namespace:silent
 dotnet_sort_system_directives_first = true
 csharp_prefer_simple_using_statement = true:suggestion
 csharp_prefer_braces = true:silent
@@ -288,12 +295,27 @@ resharper_csharp_blank_lines_around_type = 0
 resharper_csharp_indent_method_decl_pars = outside
 resharper_csharp_max_line_length = 140
 resharper_csharp_place_type_constraints_on_same_line = false
-resharper_csharp_space_before_method_call_parentheses = true
+resharper_csharp_space_before_method_call_parentheses = false
 resharper_csharp_space_before_method_parentheses = true
 resharper_csharp_stick_comment = false
 resharper_csharp_wrap_before_ternary_opsigns = false
 resharper_csharp_wrap_extends_list_style = chop_always
 resharper_csharp_wrap_multiple_type_parameter_constraints_style = chop_always
+
+# ReSharper wrapping rules - prevent lines ending with open parenthesis
+# CRITICAL: These settings ensure lines NEVER end with an open parenthesis `(`
+# Formatting rules:
+# - If parameters can fit on the same line as the method call without exceeding 140 characters, put them on the same line
+# - Otherwise, put the method call on a new line with at least the first parameter
+# - If the method is already on a new line and adding the first parameter would exceed 140, still include method call and first parameter on the same line
+resharper_csharp_wrap_arguments_style = chop_if_long
+resharper_csharp_wrap_parameters_style = chop_if_long
+resharper_csharp_wrap_after_invocation_left_parenthesis = false
+resharper_csharp_wrap_after_invocation_left_bracket = false
+resharper_csharp_wrap_after_method_call_left_parenthesis = false
+resharper_csharp_wrap_after_method_declaration_left_parenthesis = false
+resharper_csharp_wrap_after_new_left_parenthesis = false
+resharper_csharp_wrap_after_new_left_square_bracket = false
 resharper_for_built_in_types = use_explicit_type
 resharper_for_other_types = use_explicit_type
 resharper_for_simple_types = use_explicit_type
@@ -307,7 +329,14 @@ resharper_instance_members_qualify_declared_in = base_class
 resharper_max_attribute_length_for_same_line = 100
 resharper_nested_ternary_style = expanded
 resharper_place_accessorholder_attribute_on_same_line = false
-resharper_space_within_single_line_array_initializer_braces = false
+resharper_space_within_single_line_array_initializer_braces = true
+resharper_space_within_single_line_initializer_braces = true
+resharper_space_within_single_line_object_initializer_braces = true
+resharper_space_within_single_line_anonymous_method_expression_braces = true
+resharper_csharp_space_within_single_line_array_initializer_braces = true
+resharper_csharp_space_within_single_line_initializer_braces = true
+resharper_csharp_space_within_single_line_object_initializer_braces = true
+resharper_csharp_space_within_single_line_anonymous_method_expression_braces = true
 resharper_wrap_before_linq_expression = true
 resharper_wrap_linq_expressions = chop_always
 
@@ -324,3 +353,28 @@ resharper_redundant_base_qualifier_highlighting = warning
 resharper_suggest_var_or_type_elsewhere_highlighting = none
 resharper_suggest_var_or_type_simple_types_highlighting = none
 csharp_style_prefer_unbound_generic_type_in_nameof = true:suggestion
+
+# Class Member Layout (Documentation)
+# Note: .editorconfig has limited native support for member ordering.
+# ReSharper's Type Members Layout pattern should be used for enforcement.
+# The expected class member ordering structure is:
+#
+# 1. Constants (ordered by access: private, protected, internal, public)
+# 2. Nested Types (ordered by access: private, protected, internal, public)
+# 3. Static Fields (ordered by access: private, protected, internal, public)
+# 4. Instance Fields (ordered by access: private, protected, internal, public)
+# 5. Static Methods (ordered by access: private, protected, internal, public)
+#    - Partial methods come immediately before other methods of the same access modifier
+# 6. Instance Methods (ordered by access: private, protected, internal)
+#    - Partial methods come immediately before other methods of the same access modifier
+# 7. Events (ordered by access: private, protected, internal, public)
+# 8. Indexers (ordered by access: private, protected, internal, public)
+# 9. Properties (static before instance, then ordered by access: private, protected, internal, public)
+# 10. Finalizers (destructors)
+# 11. Constructors (static first, then instance ordered by access: private, protected, internal, public)
+# 12. Public Instance Methods (in this order):
+#     - Non-inherited public methods first
+#     - Inherited/override methods grouped by base class with #region {BaseClassName} Implementation / #endregion
+#     - Interface implementations grouped by interface with #region {InterfaceName} Implementation / #endregion
+#
+# Each partial class file should independently follow this structure.
