@@ -8,7 +8,11 @@
 #   unit    Run the standard test suite in the Linux container (default): verify the setup, build the image, verify the
 #           SDK and runtimes inside it, run the suite with the results directory mounted, and print a PASS or FAIL
 #           summary. Explicit tests are not run.
-#   all     Run the standard and explicit suites. Not implemented yet.
+#   all     Run the unit suite as 'unit' does, then the Explicit stress tests (TestMode=Explicit) of the five CI projects,
+#           one project per container, serialized, in the CI invocation shape. Every segment runs even when an earlier
+#           one fails. Explicit results are written to <results>/explicit. Prints one result line per segment and a PASS
+#           or FAIL summary (exit 2 when any segment could not be tested, else 1 when any segment failed). Expect a long
+#           run time.
 #   check   Verify the setup without building or running tests: derive the SDK line and runtime channels from the
 #           target frameworks, verify Source/global.json is on that SDK line, verify Docker is reachable in Linux
 #           containers mode, and verify the results directory can be used.
@@ -17,15 +21,15 @@
 #
 # Options:
 #   --results-dir <path>      Results directory (default: <repo>/TestResults/linux).
-#   --tfm <tfm>               Target framework filter (reserved for a later phase; rejected by unit and clean).
-#   --test-filter <expr>      Test filter expression (reserved for a later phase; rejected by unit and clean).
-#   --coverage                Collect coverage (reserved for a later phase; rejected by unit and clean).
+#   --tfm <tfm>               Target framework filter (reserved for a later phase; rejected by unit, all, and clean).
+#   --test-filter <expr>      Test filter expression (reserved for a later phase; rejected by unit, all, and clean).
+#   --coverage                Collect coverage (reserved for a later phase; rejected by unit, all, and clean).
 #   --remove-nuget-volume     With 'clean', also remove the NuGet cache volume (reserved for a later phase; rejected).
 #   -h, --help                Show usage and exit 0.
 #
 # Exit codes: 0 = pass, 1 = the test run executed and failed, 2 = no test verdict exists (guard, usage, or environment
-# problem, image build or assertion failure, the container could not run, no result files were produced, or a mode that
-# is not implemented yet).
+# problem, image build or assertion failure, the container could not run, no result files were produced). For 'all', the
+# exit code is 2 when any segment could not be tested, else 1 when any segment failed, else 0.
 #
 # Note: no 'set -e'. The check mode aggregates failures and the run modes map exit codes themselves, so control flow is
 # explicit.
@@ -35,6 +39,19 @@ set -u
 LT_LABEL_WIDTH=19
 LT_IMAGE_NAME='perfutils-linux-tests'
 LT_CONTAINER_RESULTS_PATH='/app/Tst/linux-tests-results'
+# Projects that define TestMode=Explicit tests; must equal the explicit_projects list of the CI job test-explicit
+# (.github/workflows/ci.yml), in the same order. Each is Tst/<name>/<name>.csproj under the Source directory.
+LT_EXPLICIT_PROJECTS=(
+    'KZDev.PerfUtils.Memory.Heap.Sequential.UnitTests'
+    'KZDev.PerfUtils.Memory.Heap.UnitTests'
+    'KZDev.PerfUtils.Memory.Native.UnitTests'
+    'KZDev.PerfUtils.Memory.Fixed.UnitTests'
+    'KZDev.PerfUtils.Memory.UnitTests'
+)
+LT_EXPLICIT_HELPER_NAME='linuxtest-explicit.sh'
+LT_CONTAINER_EXPLICIT_HELPER_PATH='/app/linuxtest-explicit.sh'
+LT_EXPLICIT_RESULTS_FOLDER='explicit'
+LT_EXPLICIT_RUNNER_OVERLAY_PATH='Tst/xunit.runner.explicit.json'
 LT_PROBLEMS=0
 LT_TMP_FILES=""
 
@@ -54,7 +71,7 @@ Usage: linuxtest.sh [unit|all|check|clean] [options]
 
 Modes (default: unit):
   unit     Run the standard test suite in the Linux container.
-  all      Run the standard and explicit test suites (not implemented yet).
+  all      Run the standard test suite, then the Explicit tests of the CI projects, one per container.
   check    Verify SDK/runtime derivation, global.json, Docker, and the results directory.
   clean    Remove the Linux test image (perfutils-linux-tests).
 
@@ -770,20 +787,54 @@ lt_guard_sequence() {
     return 0
 }
 
-lt_run_unit() {
-    local source_root="$1" results_dir="$2" results_path rc count line
-    local -a build_args=() assert_args=()
+# Checks the files that 'all' needs beyond the standard run: the Explicit test projects, the explicit runner overlay, and the
+# in-image Explicit helper. Prints nothing when they all exist; otherwise prints the problem text. Argument: source-root.
+lt_explicit_layout_problem() {
+    local root="$1" project relative missing=""
+    local -a required=()
+    for project in "${LT_EXPLICIT_PROJECTS[@]}"; do
+        required+=("Tst/${project}/${project}.csproj")
+    done
+    required+=("$LT_EXPLICIT_RUNNER_OVERLAY_PATH" "$LT_EXPLICIT_HELPER_NAME")
+    for relative in "${required[@]}"; do
+        if [ ! -f "${root}/${relative}" ]; then
+            missing="${missing:+${missing}, }${relative}"
+        fi
+    done
+    if [ -n "$missing" ]; then
+        printf 'missing required file(s) in %s: %s.' "$root" "$missing"
+    fi
+}
 
-    if ! lt_guard_sequence unit "$source_root" "$results_dir"; then
-        lt_fail_summary unit "$LT_GUARD_REASON" ""
-        return 2
+# Shared prepare sequence of the run modes: guard sequence, optional Explicit file preflight, results directory creation,
+# one image build, and one in-image assertion. Prints the FAIL summary itself when a step fails. Arguments: mode,
+# source-root, results-dir, check-explicit (0 or 1). Returns 0 on success and sets LT_PREPARE_RESULTS_PATH; returns 1 on
+# failure. The derivation is left in the LT_DV_* variables.
+LT_PREPARE_RESULTS_PATH=""
+lt_prepare() {
+    local mode="$1" source_root="$2" results_dir="$3" check_explicit="$4" results_path rc line problem
+    local -a build_args=() assert_args=()
+    LT_PREPARE_RESULTS_PATH=""
+
+    if ! lt_guard_sequence "$mode" "$source_root" "$results_dir"; then
+        lt_fail_summary "$mode" "$LT_GUARD_REASON" ""
+        return 1
     fi
     results_path="$LT_GUARD_RESULTS_PATH"
 
+    if [ "$check_explicit" -eq 1 ]; then
+        problem="$(lt_explicit_layout_problem "$source_root")"
+        if [ -n "$problem" ]; then
+            lt_report_line "Explicit projects" "FAIL: ${problem}"
+            lt_fail_summary "$mode" "explicit project check failed" "$results_path"
+            return 1
+        fi
+    fi
+
     if ! mkdir -p "$results_path"; then
         lt_err "linuxtest: error: cannot create '${results_path}'"
-        lt_fail_summary unit "could not create the results directory" ""
-        return 2
+        lt_fail_summary "$mode" "could not create the results directory" ""
+        return 1
     fi
 
     lt_out "linuxtest: building image '${LT_IMAGE_NAME}' ..."
@@ -793,8 +844,8 @@ lt_run_unit() {
     docker build "${build_args[@]}" -t "$LT_IMAGE_NAME" -f "${source_root}/linuxtest.dockerfile" "$source_root"
     rc=$?
     if [ "$rc" -ne 0 ]; then
-        lt_fail_summary unit "image build failed (docker build exit code ${rc})" "$results_path"
-        return 2
+        lt_fail_summary "$mode" "image build failed (docker build exit code ${rc})" "$results_path"
+        return 1
     fi
 
     lt_out "linuxtest: verifying image SDK and runtimes ..."
@@ -804,29 +855,197 @@ lt_run_unit() {
     docker run --rm "${assert_args[@]}" "$LT_IMAGE_NAME" bash /app/linuxtest-assert.sh
     rc=$?
     if [ "$rc" -ne 0 ]; then
-        lt_fail_summary unit "image assertion failed" "$results_path"
-        return 2
+        lt_fail_summary "$mode" "image assertion failed" "$results_path"
+        return 1
     fi
+
+    LT_PREPARE_RESULTS_PATH="$results_path"
+    return 0
+}
+
+# Segment outcome (set by lt_unit_segment and lt_explicit_segment): LT_SEG_STATUS is PASS, FAIL, or ERROR; LT_SEG_REASON
+# explains FAIL and ERROR; LT_SEG_FILES is the number of result files counted for PASS.
+LT_SEG_STATUS=""
+LT_SEG_REASON=""
+LT_SEG_FILES=0
+
+# Runs the standard unit suite in the container (the image default command). Argument: results-path.
+lt_unit_segment() {
+    local results_path="$1" rc count
+    LT_SEG_STATUS="PASS"
+    LT_SEG_REASON=""
+    LT_SEG_FILES=0
 
     lt_out "linuxtest: running unit tests in the container (Release, all test TFMs, Explicit tests excluded) ..."
     docker run --rm --mount "type=bind,source=${results_path},target=${LT_CONTAINER_RESULTS_PATH}" "$LT_IMAGE_NAME"
     rc=$?
     if [ "$rc" -ge 125 ] && [ "$rc" -le 127 ]; then
-        lt_fail_summary unit "container could not run the test command (docker run exit code ${rc})" "$results_path"
-        return 2
+        LT_SEG_STATUS="ERROR"
+        LT_SEG_REASON="container could not run the test command (docker run exit code ${rc})"
+        return 0
     fi
     if [ "$rc" -ne 0 ]; then
-        lt_fail_summary unit "tests failed (container exit code ${rc})" "$results_path"
-        return 1
+        LT_SEG_STATUS="FAIL"
+        LT_SEG_REASON="tests failed (container exit code ${rc})"
+        return 0
     fi
 
     count=$(($(find "$results_path" -maxdepth 1 -type f -name '*.results.xml' | wc -l)))
     if [ "$count" -eq 0 ]; then
-        lt_fail_summary unit "no test result files were produced" "$results_path"
+        LT_SEG_STATUS="ERROR"
+        LT_SEG_REASON="no test result files were produced"
+        return 0
+    fi
+    LT_SEG_FILES="$count"
+}
+
+# Runs the Explicit tests of one project in its own container through the in-image helper. Arguments: results-path,
+# project.
+lt_explicit_segment() {
+    local results_path="$1" project="$2" rc count explicit_path
+    LT_SEG_STATUS="PASS"
+    LT_SEG_REASON=""
+    LT_SEG_FILES=0
+
+    lt_out "linuxtest: running Explicit tests for ${project} in the container (serialized, TestMode=Explicit) ..."
+    docker run --rm --mount "type=bind,source=${results_path},target=${LT_CONTAINER_RESULTS_PATH}" "$LT_IMAGE_NAME" \
+        bash "$LT_CONTAINER_EXPLICIT_HELPER_PATH" "$project"
+    rc=$?
+    if [ "$rc" -ge 125 ] && [ "$rc" -le 127 ]; then
+        LT_SEG_STATUS="ERROR"
+        LT_SEG_REASON="explicit runner could not run or could not show executed tests (docker run exit code ${rc})"
+        return 0
+    fi
+    if [ "$rc" -ne 0 ]; then
+        LT_SEG_STATUS="FAIL"
+        LT_SEG_REASON="tests failed (container exit code ${rc})"
+        return 0
+    fi
+
+    explicit_path="${results_path}/${LT_EXPLICIT_RESULTS_FOLDER}"
+    count=0
+    if [ -d "$explicit_path" ]; then
+        count=$(($(find "$explicit_path" -maxdepth 1 -type f -name "${project}.*.results.xml" | wc -l)))
+    fi
+    if [ "$count" -eq 0 ]; then
+        LT_SEG_STATUS="ERROR"
+        LT_SEG_REASON="no test result files were produced"
+        return 0
+    fi
+    LT_SEG_FILES="$count"
+}
+
+lt_run_unit() {
+    local source_root="$1" results_dir="$2" results_path
+
+    if ! lt_prepare unit "$source_root" "$results_dir" 0; then
         return 2
     fi
-    lt_out "linuxtest: PASS (unit) - results: ${results_path} (${count} result file(s))"
+    results_path="$LT_PREPARE_RESULTS_PATH"
+
+    lt_unit_segment "$results_path"
+    if [ "$LT_SEG_STATUS" = "ERROR" ]; then
+        lt_fail_summary unit "$LT_SEG_REASON" "$results_path"
+        return 2
+    fi
+    if [ "$LT_SEG_STATUS" = "FAIL" ]; then
+        lt_fail_summary unit "$LT_SEG_REASON" "$results_path"
+        return 1
+    fi
+    lt_out "linuxtest: PASS (unit) - results: ${results_path} (${LT_SEG_FILES} result file(s))"
     return 0
+}
+
+# Formats a number of seconds as hh:mm:ss (hours are not wrapped at 24).
+lt_format_elapsed() {
+    local total="$1"
+    printf '%02d:%02d:%02d' $((total / 3600)) $(((total % 3600) / 60)) $((total % 60))
+}
+
+# Runs the unit segment and then the Explicit segment of every CI project (serialized, one container each). Every segment
+# runs even when an earlier one fails. Exit code: 2 when any segment could not be tested (or a step before the first
+# segment failed), else 1 when any segment failed, else 0.
+lt_run_all() {
+    local source_root="$1" results_dir="$2" results_path
+    local -a names=(unit "${LT_EXPLICIT_PROJECTS[@]}")
+    local -a labels=() statuses=() files=()
+    local total=${#names[@]} index name label prefix started elapsed width=0 entry
+    local failed_count=0 errored_count=0 failed_names="" errored_names=""
+    local unit_files=0 explicit_files=0 explicit_projects=0 reason
+
+    if ! lt_prepare all "$source_root" "$results_dir" 1; then
+        return 2
+    fi
+    results_path="$LT_PREPARE_RESULTS_PATH"
+
+    for ((index = 0; index < total; index++)); do
+        name="${names[$index]}"
+        label="$name"
+        if [ "$index" -gt 0 ]; then
+            label="explicit: ${name}"
+        fi
+        prefix="linuxtest: [$((index + 1))/${total}] ${label}"
+        lt_out "${prefix} ..."
+
+        started=$SECONDS
+        if [ "$index" -eq 0 ]; then
+            lt_unit_segment "$results_path"
+        else
+            lt_explicit_segment "$results_path" "$name"
+        fi
+        elapsed="$(lt_format_elapsed $((SECONDS - started)))"
+
+        if [ "$LT_SEG_STATUS" = "PASS" ]; then
+            lt_out "${prefix} - PASS (${LT_SEG_FILES} result file(s), ${elapsed})"
+        else
+            lt_out "${prefix} - ${LT_SEG_STATUS} (${LT_SEG_REASON}, ${elapsed})"
+        fi
+        labels+=("$label")
+        statuses+=("$LT_SEG_STATUS")
+        files+=("$LT_SEG_FILES")
+    done
+
+    for label in "${labels[@]}"; do
+        if [ "${#label}" -gt "$width" ]; then
+            width=${#label}
+        fi
+    done
+    lt_out "linuxtest: segment results:"
+    for ((index = 0; index < total; index++)); do
+        printf '  %-*s: %s\n' "$width" "${labels[$index]}" "${statuses[$index]}"
+        entry="${statuses[$index]}"
+        if [ "$entry" = "FAIL" ]; then
+            failed_count=$((failed_count + 1))
+            failed_names="${failed_names:+${failed_names}, }${names[$index]}"
+        elif [ "$entry" = "ERROR" ]; then
+            errored_count=$((errored_count + 1))
+            errored_names="${errored_names:+${errored_names}, }${names[$index]}"
+        fi
+    done
+
+    if [ "$failed_count" -eq 0 ] && [ "$errored_count" -eq 0 ]; then
+        for ((index = 0; index < total; index++)); do
+            if [ "${names[$index]}" = "unit" ]; then
+                unit_files=$((unit_files + files[index]))
+            else
+                explicit_projects=$((explicit_projects + 1))
+                explicit_files=$((explicit_files + files[index]))
+            fi
+        done
+        lt_out "linuxtest: PASS (all) - results: ${results_path} (unit: ${unit_files} result file(s); explicit: ${explicit_projects} project(s), ${explicit_files} result file(s) in ${results_path}/${LT_EXPLICIT_RESULTS_FOLDER})"
+        return 0
+    fi
+
+    if [ "$errored_count" -gt 0 ]; then
+        reason="${errored_count} of ${total} segment(s) could not be tested: ${errored_names}"
+        if [ "$failed_count" -gt 0 ]; then
+            reason="${reason}; tests failed in ${failed_count}: ${failed_names}"
+        fi
+        lt_fail_summary all "$reason" "$results_path"
+        return 2
+    fi
+    lt_fail_summary all "tests failed in ${failed_count} of ${total} segment(s): ${failed_names}" "$results_path"
+    return 1
 }
 
 lt_run_clean() {
@@ -893,7 +1112,7 @@ lt_main() {
         return 2
     fi
 
-    if { [ "$LT_MODE" = "unit" ] || [ "$LT_MODE" = "clean" ]; } && [ -n "$LT_FIRST_RESERVED" ]; then
+    if { [ "$LT_MODE" = "unit" ] || [ "$LT_MODE" = "all" ] || [ "$LT_MODE" = "clean" ]; } && [ -n "$LT_FIRST_RESERVED" ]; then
         lt_err "linuxtest: error: option '${LT_FIRST_RESERVED}' is not implemented yet and cannot be used with '${LT_MODE}'."
         lt_usage_lines >&2
         return 2
@@ -908,15 +1127,15 @@ lt_main() {
             lt_run_unit "$(lt_source_root)" "$LT_RESULTS_DIR"
             return $?
             ;;
+        all)
+            lt_run_all "$(lt_source_root)" "$LT_RESULTS_DIR"
+            return $?
+            ;;
         clean)
             lt_run_clean
             return $?
             ;;
     esac
-
-    lt_out "linuxtest: '${LT_MODE}' is not implemented yet."
-    lt_out "linuxtest: FAIL (${LT_MODE}) - mode not implemented yet"
-    return 2
 }
 
 #endregion

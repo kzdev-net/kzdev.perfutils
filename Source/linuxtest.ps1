@@ -10,7 +10,11 @@
     unit    Run the standard test suite in the Linux container (default): verify the setup, build the image,
             verify the SDK and runtimes inside it, run the suite with the results directory mounted, and print a
             PASS or FAIL summary. Explicit tests are not run.
-    all     Run the standard and explicit suites. Not implemented yet.
+    all     Run the unit suite as 'unit' does, then the Explicit stress tests (TestMode=Explicit) of the five CI
+            projects, one project per container, serialized, in the CI invocation shape. Every segment runs even
+            when an earlier one fails. Explicit results are written to <results>/explicit. Prints one result line
+            per segment and a PASS or FAIL summary (exit 2 when any segment could not be tested, else 1 when any
+            segment failed). Expect a long run time.
     check   Verify the setup without building or running tests: derive the SDK line and runtime channels from
             the target frameworks, verify Source/global.json is on that SDK line, verify Docker is reachable in
             Linux containers mode, and verify the results directory can be used.
@@ -19,15 +23,15 @@
 
   Options (parsed by this script, not by the PowerShell parameter binder, so that usage errors exit 2):
     -ResultsDir <path>   Results directory (default: <repo>/TestResults/linux).
-    -Tfm <tfm>           Target framework filter (reserved for a later phase; rejected by unit and clean).
-    -TestFilter <expr>   Test filter expression (reserved for a later phase; rejected by unit and clean).
-    -Coverage            Collect coverage (reserved for a later phase; rejected by unit and clean).
+    -Tfm <tfm>           Target framework filter (reserved for a later phase; rejected by unit, all, and clean).
+    -TestFilter <expr>   Test filter expression (reserved for a later phase; rejected by unit, all, and clean).
+    -Coverage            Collect coverage (reserved for a later phase; rejected by unit, all, and clean).
     -RemoveNugetVolume   With 'clean', also remove the NuGet cache volume (reserved for a later phase; rejected).
     -Help                Show usage and exit 0.
 
   Exit codes: 0 = pass, 1 = the test run executed and failed, 2 = no test verdict exists (guard, usage, or
   environment problem, image build or assertion failure, the container could not run, no result files were
-  produced, or a mode that is not implemented yet).
+  produced). For 'all', the exit code is 2 when any segment could not be tested, else 1 when any segment failed, else 0.
 
 .EXAMPLE
   .\linuxtest.ps1 check
@@ -46,6 +50,18 @@ $script:LtContainerResultsPath = '/app/Tst/linux-tests-results'
 $script:LtResultFilePattern = '.results.xml'
 # Directory names excluded by Source/.dockerignore (exact, case-sensitive segment match).
 $script:LtDockerIgnoredNames = @('bin', 'obj', 'TestResults', 'linux-tests-results', 'BenchmarkDotNet.Artifacts', '.vs', '.idea', '.vscode')
+# Projects that define TestMode=Explicit tests; must equal the explicit_projects list of the CI job test-explicit
+# (.github/workflows/ci.yml), in the same order. Each is Tst/<name>/<name>.csproj under the Source directory.
+$script:LtExplicitProjects = @(
+    'KZDev.PerfUtils.Memory.Heap.Sequential.UnitTests',
+    'KZDev.PerfUtils.Memory.Heap.UnitTests',
+    'KZDev.PerfUtils.Memory.Native.UnitTests',
+    'KZDev.PerfUtils.Memory.Fixed.UnitTests',
+    'KZDev.PerfUtils.Memory.UnitTests')
+$script:LtExplicitHelperName = 'linuxtest-explicit.sh'
+$script:LtContainerExplicitHelperPath = '/app/linuxtest-explicit.sh'
+$script:LtExplicitResultsFolder = 'explicit'
+$script:LtExplicitRunnerOverlayPath = 'Tst/xunit.runner.explicit.json'
 
 #region Output helpers
 
@@ -65,7 +81,7 @@ function Get-LtUsageLines {
         '',
         'Modes (default: unit):',
         '  unit     Run the standard test suite in the Linux container.',
-        '  all      Run the standard and explicit test suites (not implemented yet).',
+        '  all      Run the standard test suite, then the Explicit tests of the CI projects, one per container.',
         '  check    Verify SDK/runtime derivation, global.json, Docker, and the results directory.',
         '  clean    Remove the Linux test image (perfutils-linux-tests).',
         '',
@@ -904,23 +920,60 @@ function Invoke-LtGuardSequence {
     return $outcome
 }
 
-function Invoke-LtUnit {
-    param([string]$SourceRoot, [string]$ResultsDir)
+# Checks the files that 'all' needs beyond the standard run: the Explicit test projects, the explicit runner overlay, and
+# the in-image Explicit helper. Returns an empty string when they all exist; otherwise the problem text.
+function Test-LtExplicitLayout {
+    param([string]$SourceRoot)
 
-    $guard = Invoke-LtGuardSequence -Mode 'unit' -SourceRoot $SourceRoot -ResultsDir $ResultsDir
+    $required = New-Object System.Collections.Generic.List[string]
+    foreach ($project in $script:LtExplicitProjects) {
+        $required.Add('Tst/' + $project + '/' + $project + '.csproj')
+    }
+    $required.Add($script:LtExplicitRunnerOverlayPath)
+    $required.Add($script:LtExplicitHelperName)
+
+    $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($relative in $required) {
+        if (-not [System.IO.File]::Exists((Join-Path $SourceRoot $relative))) {
+            $missing.Add($relative)
+        }
+    }
+    if ($missing.Count -eq 0) {
+        return ''
+    }
+    return 'missing required file(s) in ' + $SourceRoot + ': ' + ($missing -join ', ') + '.'
+}
+
+# Shared prepare sequence of the run modes: guard sequence, optional Explicit file preflight, results directory creation,
+# one image build, and one in-image assertion. Prints the FAIL summary itself when a step fails. Returns Ok, ResultsPath,
+# and Derivation.
+function Invoke-LtPrepare {
+    param([string]$Mode, [string]$SourceRoot, [string]$ResultsDir, [bool]$CheckExplicit)
+
+    $outcome = [pscustomobject]@{ Ok = $false; ResultsPath = ''; Derivation = $null }
+    $guard = Invoke-LtGuardSequence -Mode $Mode -SourceRoot $SourceRoot -ResultsDir $ResultsDir
     if (-not $guard.Ok) {
-        Write-LtFailSummary -Mode 'unit' -Reason $guard.Reason -ResultsPath ''
-        return 2
+        Write-LtFailSummary -Mode $Mode -Reason $guard.Reason -ResultsPath ''
+        return $outcome
     }
     $resultsPath = $guard.ResultsPath
+
+    if ($CheckExplicit) {
+        $problem = Test-LtExplicitLayout -SourceRoot $SourceRoot
+        if ($problem.Length -gt 0) {
+            Write-LtReportLine 'Explicit projects' ('FAIL: ' + $problem)
+            Write-LtFailSummary -Mode $Mode -Reason 'explicit project check failed' -ResultsPath $resultsPath
+            return $outcome
+        }
+    }
 
     try {
         [void][System.IO.Directory]::CreateDirectory($resultsPath)
     }
     catch {
         Write-LtErr ('linuxtest: error: ' + $_.Exception.Message)
-        Write-LtFailSummary -Mode 'unit' -Reason 'could not create the results directory' -ResultsPath ''
-        return 2
+        Write-LtFailSummary -Mode $Mode -Reason 'could not create the results directory' -ResultsPath ''
+        return $outcome
     }
 
     Write-LtOut ("linuxtest: building image '" + $script:LtImageName + "' ...")
@@ -928,9 +981,9 @@ function Invoke-LtUnit {
         @('-t', $script:LtImageName, '-f', (Join-Path $SourceRoot 'linuxtest.dockerfile'), $SourceRoot)
     $exitCode = Invoke-LtDocker -Arguments $buildArguments
     if ($exitCode -ne 0) {
-        Write-LtFailSummary -Mode 'unit' -Reason ('image build failed (docker build exit code ' + $exitCode + ')') `
+        Write-LtFailSummary -Mode $Mode -Reason ('image build failed (docker build exit code ' + $exitCode + ')') `
             -ResultsPath $resultsPath
-        return 2
+        return $outcome
     }
 
     Write-LtOut 'linuxtest: verifying image SDK and runtimes ...'
@@ -938,33 +991,207 @@ function Invoke-LtUnit {
         @($script:LtImageName, 'bash', '/app/linuxtest-assert.sh')
     $exitCode = Invoke-LtDocker -Arguments $assertArguments
     if ($exitCode -ne 0) {
-        Write-LtFailSummary -Mode 'unit' -Reason 'image assertion failed' -ResultsPath $resultsPath
-        return 2
+        Write-LtFailSummary -Mode $Mode -Reason 'image assertion failed' -ResultsPath $resultsPath
+        return $outcome
     }
 
+    $outcome.Ok = $true
+    $outcome.ResultsPath = $resultsPath
+    $outcome.Derivation = $guard.Derivation
+    return $outcome
+}
+
+# Runs the standard unit suite in the container (the image default command). Returns Status (PASS, FAIL, or ERROR), Reason,
+# and ResultFiles (the result files directly in the results directory, counted for PASS).
+function Invoke-LtUnitSegment {
+    param([string]$ResultsPath)
+
+    $segment = [pscustomobject]@{ Status = 'PASS'; Reason = ''; ResultFiles = 0 }
     Write-LtOut 'linuxtest: running unit tests in the container (Release, all test TFMs, Explicit tests excluded) ...'
     $runArguments = @('run', '--rm', '--mount',
-        ('type=bind,source=' + $resultsPath + ',target=' + $script:LtContainerResultsPath), $script:LtImageName)
+        ('type=bind,source=' + $ResultsPath + ',target=' + $script:LtContainerResultsPath), $script:LtImageName)
     $exitCode = Invoke-LtDocker -Arguments $runArguments
     if (($exitCode -ge 125) -and ($exitCode -le 127)) {
-        Write-LtFailSummary -Mode 'unit' -ResultsPath $resultsPath `
-            -Reason ('container could not run the test command (docker run exit code ' + $exitCode + ')')
-        return 2
+        $segment.Status = 'ERROR'
+        $segment.Reason = 'container could not run the test command (docker run exit code ' + $exitCode + ')'
+        return $segment
     }
     if ($exitCode -ne 0) {
-        Write-LtFailSummary -Mode 'unit' -Reason ('tests failed (container exit code ' + $exitCode + ')') `
-            -ResultsPath $resultsPath
-        return 1
+        $segment.Status = 'FAIL'
+        $segment.Reason = 'tests failed (container exit code ' + $exitCode + ')'
+        return $segment
     }
 
-    $resultFiles = @([System.IO.Directory]::GetFiles($resultsPath, '*' + $script:LtResultFilePattern) |
+    $resultFiles = @([System.IO.Directory]::GetFiles($ResultsPath, '*' + $script:LtResultFilePattern) |
             Where-Object { $_.EndsWith($script:LtResultFilePattern, [System.StringComparison]::OrdinalIgnoreCase) })
     if ($resultFiles.Count -eq 0) {
-        Write-LtFailSummary -Mode 'unit' -Reason 'no test result files were produced' -ResultsPath $resultsPath
+        $segment.Status = 'ERROR'
+        $segment.Reason = 'no test result files were produced'
+        return $segment
+    }
+    $segment.ResultFiles = $resultFiles.Count
+    return $segment
+}
+
+# Runs the Explicit tests of one project in its own container through the in-image helper. Returns Status (PASS, FAIL, or
+# ERROR), Reason, and ResultFiles (the project's result files in the explicit results folder, counted for PASS).
+function Invoke-LtExplicitSegment {
+    param([string]$ResultsPath, [string]$Project)
+
+    $segment = [pscustomobject]@{ Status = 'PASS'; Reason = ''; ResultFiles = 0 }
+    Write-LtOut ('linuxtest: running Explicit tests for ' + $Project + ' in the container (serialized, TestMode=Explicit) ...')
+    $runArguments = @('run', '--rm', '--mount',
+        ('type=bind,source=' + $ResultsPath + ',target=' + $script:LtContainerResultsPath), $script:LtImageName,
+        'bash', $script:LtContainerExplicitHelperPath, $Project)
+    $exitCode = Invoke-LtDocker -Arguments $runArguments
+    if (($exitCode -ge 125) -and ($exitCode -le 127)) {
+        $segment.Status = 'ERROR'
+        $segment.Reason = 'explicit runner could not run or could not show executed tests (docker run exit code ' +
+            $exitCode + ')'
+        return $segment
+    }
+    if ($exitCode -ne 0) {
+        $segment.Status = 'FAIL'
+        $segment.Reason = 'tests failed (container exit code ' + $exitCode + ')'
+        return $segment
+    }
+
+    $explicitPath = Join-Path $ResultsPath $script:LtExplicitResultsFolder
+    $resultFiles = @()
+    if ([System.IO.Directory]::Exists($explicitPath)) {
+        $resultFiles = @([System.IO.Directory]::GetFiles($explicitPath, $Project + '.*' + $script:LtResultFilePattern) |
+                Where-Object { $_.EndsWith($script:LtResultFilePattern, [System.StringComparison]::OrdinalIgnoreCase) })
+    }
+    if ($resultFiles.Count -eq 0) {
+        $segment.Status = 'ERROR'
+        $segment.Reason = 'no test result files were produced'
+        return $segment
+    }
+    $segment.ResultFiles = $resultFiles.Count
+    return $segment
+}
+
+function Invoke-LtUnit {
+    param([string]$SourceRoot, [string]$ResultsDir)
+
+    $prepared = Invoke-LtPrepare -Mode 'unit' -SourceRoot $SourceRoot -ResultsDir $ResultsDir -CheckExplicit $false
+    if (-not $prepared.Ok) {
         return 2
     }
-    Write-LtOut ('linuxtest: PASS (unit) - results: ' + $resultsPath + ' (' + $resultFiles.Count + ' result file(s))')
+    $resultsPath = $prepared.ResultsPath
+
+    $segment = Invoke-LtUnitSegment -ResultsPath $resultsPath
+    if ($segment.Status -eq 'ERROR') {
+        Write-LtFailSummary -Mode 'unit' -Reason $segment.Reason -ResultsPath $resultsPath
+        return 2
+    }
+    if ($segment.Status -eq 'FAIL') {
+        Write-LtFailSummary -Mode 'unit' -Reason $segment.Reason -ResultsPath $resultsPath
+        return 1
+    }
+    Write-LtOut ('linuxtest: PASS (unit) - results: ' + $resultsPath + ' (' + $segment.ResultFiles + ' result file(s))')
     return 0
+}
+
+# Formats a duration as hh:mm:ss (hours are not wrapped at 24).
+function Format-LtElapsed {
+    param([TimeSpan]$Elapsed)
+    return ('{0:00}:{1:00}:{2:00}' -f [int][math]::Floor($Elapsed.TotalHours), $Elapsed.Minutes, $Elapsed.Seconds)
+}
+
+# Runs the unit segment and then the Explicit segment of every CI project (serialized, one container each). Every segment
+# runs even when an earlier one fails. Exit code: 2 when any segment could not be tested (or a step before the first
+# segment failed), else 1 when any segment failed, else 0.
+function Invoke-LtAll {
+    param([string]$SourceRoot, [string]$ResultsDir)
+
+    $prepared = Invoke-LtPrepare -Mode 'all' -SourceRoot $SourceRoot -ResultsDir $ResultsDir -CheckExplicit $true
+    if (-not $prepared.Ok) {
+        return 2
+    }
+    $resultsPath = $prepared.ResultsPath
+
+    $names = @('unit') + @($script:LtExplicitProjects)
+    $total = $names.Count
+    $segments = New-Object System.Collections.Generic.List[object]
+    for ($index = 0; $index -lt $total; $index++) {
+        $name = [string]$names[$index]
+        $label = $name
+        if ($index -gt 0) {
+            $label = 'explicit: ' + $name
+        }
+        $prefix = 'linuxtest: [' + ($index + 1) + '/' + $total + '] ' + $label
+        Write-LtOut ($prefix + ' ...')
+
+        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        if ($index -eq 0) {
+            $segment = Invoke-LtUnitSegment -ResultsPath $resultsPath
+        }
+        else {
+            $segment = Invoke-LtExplicitSegment -ResultsPath $resultsPath -Project $name
+        }
+        $stopwatch.Stop()
+        $elapsed = Format-LtElapsed -Elapsed $stopwatch.Elapsed
+
+        if ($segment.Status -eq 'PASS') {
+            Write-LtOut ($prefix + ' - PASS (' + $segment.ResultFiles + ' result file(s), ' + $elapsed + ')')
+        }
+        else {
+            Write-LtOut ($prefix + ' - ' + $segment.Status + ' (' + $segment.Reason + ', ' + $elapsed + ')')
+        }
+        $segments.Add([pscustomobject]@{
+                Name        = $name
+                Label       = $label
+                Status      = [string]$segment.Status
+                ResultFiles = [int]$segment.ResultFiles
+            })
+    }
+
+    $width = 0
+    foreach ($entry in $segments) {
+        if ($entry.Label.Length -gt $width) {
+            $width = $entry.Label.Length
+        }
+    }
+    Write-LtOut 'linuxtest: segment results:'
+    foreach ($entry in $segments) {
+        Write-LtOut ('  ' + $entry.Label.PadRight($width) + ': ' + $entry.Status)
+    }
+
+    $failed = @($segments | Where-Object { $_.Status -eq 'FAIL' })
+    $errored = @($segments | Where-Object { $_.Status -eq 'ERROR' })
+    if (($failed.Count -eq 0) -and ($errored.Count -eq 0)) {
+        $unitFiles = 0
+        $explicitFiles = 0
+        $explicitProjects = 0
+        foreach ($entry in $segments) {
+            if ($entry.Name -ceq 'unit') {
+                $unitFiles += $entry.ResultFiles
+            }
+            else {
+                $explicitProjects++
+                $explicitFiles += $entry.ResultFiles
+            }
+        }
+        $explicitPath = Join-Path $resultsPath $script:LtExplicitResultsFolder
+        Write-LtOut ('linuxtest: PASS (all) - results: ' + $resultsPath + ' (unit: ' + $unitFiles + ' result file(s); explicit: ' +
+            $explicitProjects + ' project(s), ' + $explicitFiles + ' result file(s) in ' + $explicitPath + ')')
+        return 0
+    }
+
+    $failedNames = (@($failed | ForEach-Object { $_.Name })) -join ', '
+    if ($errored.Count -gt 0) {
+        $erroredNames = (@($errored | ForEach-Object { $_.Name })) -join ', '
+        $reason = $errored.Count.ToString() + ' of ' + $total + ' segment(s) could not be tested: ' + $erroredNames
+        if ($failed.Count -gt 0) {
+            $reason += '; tests failed in ' + $failed.Count + ': ' + $failedNames
+        }
+        Write-LtFailSummary -Mode 'all' -Reason $reason -ResultsPath $resultsPath
+        return 2
+    }
+    Write-LtFailSummary -Mode 'all' -ResultsPath $resultsPath `
+        -Reason ('tests failed in ' + $failed.Count + ' of ' + $total + ' segment(s): ' + $failedNames)
+    return 1
 }
 
 function Invoke-LtClean {
@@ -1033,7 +1260,8 @@ function Invoke-LtMain {
         return 2
     }
 
-    if ((($parsed.Mode -eq 'unit') -or ($parsed.Mode -eq 'clean')) -and ($null -ne $parsed.FirstReserved)) {
+    if ((($parsed.Mode -eq 'unit') -or ($parsed.Mode -eq 'all') -or ($parsed.Mode -eq 'clean')) -and
+        ($null -ne $parsed.FirstReserved)) {
         Write-LtErr ("linuxtest: error: option '" + $parsed.FirstReserved + "' is not implemented yet and cannot be used with '" +
             $parsed.Mode + "'.")
         foreach ($line in (Get-LtUsageLines)) {
@@ -1049,13 +1277,10 @@ function Invoke-LtMain {
     if ($parsed.Mode -eq 'unit') {
         return (Invoke-LtUnit -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir)
     }
-    if ($parsed.Mode -eq 'clean') {
-        return (Invoke-LtClean)
+    if ($parsed.Mode -eq 'all') {
+        return (Invoke-LtAll -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir)
     }
-
-    Write-LtOut ("linuxtest: '" + $parsed.Mode + "' is not implemented yet.")
-    Write-LtOut ('linuxtest: FAIL (' + $parsed.Mode + ') - mode not implemented yet')
-    return 2
+    return (Invoke-LtClean)
 }
 
 #endregion
