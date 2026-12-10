@@ -7,23 +7,27 @@
   Source directory and has the same modes and options as linuxtest.sh.
 
   Modes:
-    unit    Run the standard test suite in the Linux container (default). Not implemented yet.
+    unit    Run the standard test suite in the Linux container (default): verify the setup, build the image,
+            verify the SDK and runtimes inside it, run the suite with the results directory mounted, and print a
+            PASS or FAIL summary. Explicit tests are not run.
     all     Run the standard and explicit suites. Not implemented yet.
     check   Verify the setup without building or running tests: derive the SDK line and runtime channels from
             the target frameworks, verify Source/global.json is on that SDK line, verify Docker is reachable in
             Linux containers mode, and verify the results directory can be used.
-    clean   Remove the Linux test artifacts. Not implemented yet.
+    clean   Remove the Linux test image (perfutils-linux-tests). A missing image is not an error. Refuses (exit 2)
+            when containers created from the image exist; it never removes containers or host results.
 
   Options (parsed by this script, not by the PowerShell parameter binder, so that usage errors exit 2):
     -ResultsDir <path>   Results directory (default: <repo>/TestResults/linux).
-    -Tfm <tfm>           Target framework filter (reserved for a later phase).
-    -TestFilter <expr>   Test filter expression (reserved for a later phase).
-    -Coverage            Collect coverage (reserved for a later phase).
-    -RemoveNugetVolume   With 'clean', also remove the NuGet cache volume (reserved for a later phase).
+    -Tfm <tfm>           Target framework filter (reserved for a later phase; rejected by unit and clean).
+    -TestFilter <expr>   Test filter expression (reserved for a later phase; rejected by unit and clean).
+    -Coverage            Collect coverage (reserved for a later phase; rejected by unit and clean).
+    -RemoveNugetVolume   With 'clean', also remove the NuGet cache volume (reserved for a later phase; rejected).
     -Help                Show usage and exit 0.
 
-  Exit codes: 0 = pass, 1 = test failure (reserved for run modes), 2 = guard, usage, or environment problem, or a
-  mode that is not implemented yet (nothing was tested).
+  Exit codes: 0 = pass, 1 = the test run executed and failed, 2 = no test verdict exists (guard, usage, or
+  environment problem, image build or assertion failure, the container could not run, no result files were
+  produced, or a mode that is not implemented yet).
 
 .EXAMPLE
   .\linuxtest.ps1 check
@@ -37,6 +41,11 @@ $script:LtExcludedDirectoryNames = @(
     'node_modules', '.git')
 $script:LtModes = @('unit', 'all', 'check', 'clean')
 $script:LtLabelWidth = 19
+$script:LtImageName = 'perfutils-linux-tests'
+$script:LtContainerResultsPath = '/app/Tst/linux-tests-results'
+$script:LtResultFilePattern = '.results.xml'
+# Directory names excluded by Source/.dockerignore (exact, case-sensitive segment match).
+$script:LtDockerIgnoredNames = @('bin', 'obj', 'TestResults', 'linux-tests-results', 'BenchmarkDotNet.Artifacts', '.vs', '.idea', '.vscode')
 
 #region Output helpers
 
@@ -55,10 +64,10 @@ function Get-LtUsageLines {
         'Usage: linuxtest.ps1 [unit|all|check|clean] [options]',
         '',
         'Modes (default: unit):',
-        '  unit     Run the standard test suite in the Linux container (not implemented yet).',
+        '  unit     Run the standard test suite in the Linux container.',
         '  all      Run the standard and explicit test suites (not implemented yet).',
         '  check    Verify SDK/runtime derivation, global.json, Docker, and the results directory.',
-        '  clean    Remove Linux test artifacts (not implemented yet).',
+        '  clean    Remove the Linux test image (perfutils-linux-tests).',
         '',
         'Options:',
         '  -ResultsDir <path>   Results directory (default: <repo>/TestResults/linux).',
@@ -127,7 +136,9 @@ function ConvertFrom-LtArguments {
         RemoveNugetVolume = $false
         Help              = $false
         Error             = $null
+        FirstReserved     = $null
     }
+    $reservedKeys = @('Tfm', 'TestFilter', 'Coverage', 'RemoveNugetVolume')
     $valueOptions = @{ 'resultsdir' = 'ResultsDir'; 'tfm' = 'Tfm'; 'testfilter' = 'TestFilter' }
     $flagOptions = @{ 'coverage' = 'Coverage'; 'removenugetvolume' = 'RemoveNugetVolume'; 'help' = 'Help'; 'h' = 'Help' }
 
@@ -161,6 +172,9 @@ function ConvertFrom-LtArguments {
 
         if ($valueOptions.ContainsKey($body)) {
             $key = [string]$valueOptions[$body]
+            if (($reservedKeys -contains $key) -and ($null -eq $parsed.FirstReserved)) {
+                $parsed.FirstReserved = '-' + $body
+            }
             $value = $null
             if ($null -ne $inline) {
                 $value = $inline
@@ -183,6 +197,9 @@ function ConvertFrom-LtArguments {
 
         if ($flagOptions.ContainsKey($body)) {
             $key = [string]$flagOptions[$body]
+            if (($reservedKeys -contains $key) -and ($null -eq $parsed.FirstReserved)) {
+                $parsed.FirstReserved = '-' + $body
+            }
             if ($null -ne $inline) {
                 Set-LtFirstError $parsed ("option '" + $arg + "' does not take a value")
                 continue
@@ -381,6 +398,24 @@ function Get-LtDockerBuildArgs {
         '--build-arg', ('RUNTIME_CHANNELS=' + $Derivation.RuntimeChannels))
 }
 
+# The only place the run-time expectations for linuxtest-assert.sh are constructed. They come from the same derivation
+# as the build arguments; LINUXTEST_RUNTIME_CHANNELS is always supplied (possibly empty).
+function Get-LtDockerAssertArgs {
+    param([object]$Derivation)
+    return @(
+        '-e', ('LINUXTEST_SDK_LINE=' + $Derivation.SdkLine),
+        '-e', ('LINUXTEST_RUNTIME_CHANNELS=' + $Derivation.RuntimeChannels))
+}
+
+function Get-LtNoTfmsMessage {
+    return 'no .NET 5+ target framework is declared in Directory.Build.props, Directory.Build.targets, or ' +
+        '*.csproj files under the Source directory.'
+}
+
+function Get-LtNoTestTfmsMessage {
+    return 'no .NET 5+ target framework is declared under Tst; runtime channels cannot be derived.'
+}
+
 #endregion
 
 #region Guard checks
@@ -433,40 +468,140 @@ function Test-LtGlobalJson {
     return New-LtResult 'global.json' 'PASS' '' ($value + ' - OK')
 }
 
-function Test-LtDockerPreflight {
+#endregion
+
+#region Docker process helpers
+
+# Returns the resolved path of the docker executable, or $null when the CLI is not on PATH.
+function Get-LtDockerPath {
     $command = Get-Command -Name 'docker' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $command) {
-        return New-LtResult 'Docker' 'FAIL' 'Docker CLI not found on PATH.' ''
+        return $null
     }
+    return [string]$command.Path
+}
 
+# Quotes one argument using the Windows CommandLineToArgvW rules (Windows PowerShell 5.1 has no ProcessStartInfo.ArgumentList).
+function ConvertTo-LtQuotedArgument {
+    param([string]$Argument)
+
+    if (($Argument.Length -gt 0) -and ($Argument.IndexOfAny([char[]]@(' ', "`t", "`n", "`v", '"')) -lt 0)) {
+        return $Argument
+    }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append([char]'"')
+    $backslashes = 0
+    foreach ($character in $Argument.ToCharArray()) {
+        if ($character -eq [char]'\') {
+            $backslashes++
+            continue
+        }
+        if ($character -eq [char]'"') {
+            [void]$builder.Append([char]'\', ($backslashes * 2) + 1)
+            [void]$builder.Append([char]'"')
+            $backslashes = 0
+            continue
+        }
+        if ($backslashes -gt 0) {
+            [void]$builder.Append([char]'\', $backslashes)
+            $backslashes = 0
+        }
+        [void]$builder.Append($character)
+    }
+    if ($backslashes -gt 0) {
+        [void]$builder.Append([char]'\', $backslashes * 2)
+    }
+    [void]$builder.Append([char]'"')
+    return $builder.ToString()
+}
+
+function New-LtDockerStartInfo {
+    param([string]$DockerPath, [string[]]$Arguments, [bool]$Capture)
+
+    $quoted = @($Arguments | ForEach-Object { ConvertTo-LtQuotedArgument -Argument $_ })
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = $command.Path
-    $startInfo.Arguments = 'info --format "{{.OSType}}|{{.ServerVersion}}"'
+    $startInfo.FileName = $DockerPath
+    $startInfo.Arguments = $quoted -join ' '
     $startInfo.UseShellExecute = $false
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.RedirectStandardError = $true
-    $startInfo.CreateNoWindow = $true
+    if ($Capture) {
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.CreateNoWindow = $true
+    }
+    return $startInfo
+}
 
-    $stdout = ''
-    $stderr = ''
-    $exitCode = 0
+# Runs docker with stdout and stderr captured. Returns Started, Error (when it could not start), StdOut, StdErr, ExitCode.
+function Invoke-LtDockerCapture {
+    param([string[]]$Arguments)
+
+    $result = [pscustomobject]@{ Started = $false; Error = ''; StdOut = ''; StdErr = ''; ExitCode = 0 }
+    $dockerPath = Get-LtDockerPath
+    if ($null -eq $dockerPath) {
+        $result.Error = 'Docker CLI not found on PATH.'
+        return $result
+    }
+    $startInfo = New-LtDockerStartInfo -DockerPath $dockerPath -Arguments $Arguments -Capture $true
     try {
         $process = [System.Diagnostics.Process]::Start($startInfo)
         try {
             $outTask = $process.StandardOutput.ReadToEndAsync()
             $errTask = $process.StandardError.ReadToEndAsync()
             $process.WaitForExit()
-            $stdout = $outTask.Result
-            $stderr = $errTask.Result
-            $exitCode = $process.ExitCode
+            $result.StdOut = $outTask.Result
+            $result.StdErr = $errTask.Result
+            $result.ExitCode = $process.ExitCode
+            $result.Started = $true
         }
         finally {
             $process.Dispose()
         }
     }
     catch {
-        return New-LtResult 'Docker' 'FAIL' ("Cannot run the Docker CLI '" + $command.Path + "': " + $_.Exception.Message) ''
+        $result.Error = "Cannot run the Docker CLI '" + $dockerPath + "': " + $_.Exception.Message
     }
+    return $result
+}
+
+# Runs docker with the console inherited (output appears live and is not captured). Returns only the exit code;
+# 127 when docker cannot be started (the reason is written to stderr).
+function Invoke-LtDocker {
+    param([string[]]$Arguments)
+
+    $dockerPath = Get-LtDockerPath
+    if ($null -eq $dockerPath) {
+        Write-LtErr 'linuxtest: error: Docker CLI not found on PATH.'
+        return 127
+    }
+    $startInfo = New-LtDockerStartInfo -DockerPath $dockerPath -Arguments $Arguments -Capture $false
+    try {
+        $process = [System.Diagnostics.Process]::Start($startInfo)
+        try {
+            $process.WaitForExit()
+            return [int]$process.ExitCode
+        }
+        finally {
+            $process.Dispose()
+        }
+    }
+    catch {
+        Write-LtErr ("linuxtest: error: Cannot run the Docker CLI '" + $dockerPath + "': " + $_.Exception.Message)
+        return 127
+    }
+}
+
+#endregion
+
+#region Guard checks (Docker and results directory)
+
+function Test-LtDockerPreflight {
+    $capture = Invoke-LtDockerCapture -Arguments @('info', '--format', '{{.OSType}}|{{.ServerVersion}}')
+    if (-not $capture.Started) {
+        return New-LtResult 'Docker' 'FAIL' $capture.Error ''
+    }
+    $stdout = $capture.StdOut
+    $stderr = $capture.StdErr
+    $exitCode = $capture.ExitCode
 
     $errorLine = ''
     foreach ($line in ($stderr -split "\r?\n")) {
@@ -507,6 +642,10 @@ function Test-LtResultsDirectory {
 
     $probeDirectory = $null
     $willCreate = $false
+    if ($Path.IndexOfAny([char[]]@(',', '"')) -ge 0) {
+        return New-LtResult 'Results directory' 'FAIL' ("the path contains ',' or '""', " +
+            'which cannot be used in a Docker --mount value.') $Path
+    }
     if ([System.IO.File]::Exists($Path)) {
         return New-LtResult 'Results directory' 'FAIL' 'the path exists and is a file, not a directory.' $Path
     }
@@ -577,9 +716,7 @@ function Invoke-LtCheck {
     $derivation = Get-LtDerivation -SourceRoot $SourceRoot
 
     if ($derivation.Failure -eq 'NoTfms') {
-        $message = 'no .NET 5+ target framework is declared in Directory.Build.props, Directory.Build.targets, or ' +
-            '*.csproj files under the Source directory.'
-        Write-LtReportLine 'Highest TFM' ('FAIL: ' + $message)
+        Write-LtReportLine 'Highest TFM' ('FAIL: ' + (Get-LtNoTfmsMessage))
         Write-LtReportLine 'SDK line' 'SKIPPED (no TFMs)'
         Write-LtReportLine 'Test TFMs' 'SKIPPED (no TFMs)'
         Write-LtReportLine 'Runtime channels' 'SKIPPED (no TFMs)'
@@ -589,8 +726,7 @@ function Invoke-LtCheck {
         Write-LtReportLine 'Highest TFM' ($derivation.HighestTfm + ' (declared in: ' + ($derivation.HighestSources -join ', ') + ')')
         Write-LtReportLine 'SDK line' $derivation.SdkLine
         if ($derivation.Failure -eq 'NoTestTfms') {
-            Write-LtReportLine 'Test TFMs' ('FAIL: no .NET 5+ target framework is declared under Tst; ' +
-                'runtime channels cannot be derived.')
+            Write-LtReportLine 'Test TFMs' ('FAIL: ' + (Get-LtNoTestTfmsMessage))
             Write-LtReportLine 'Runtime channels' 'SKIPPED (no test TFMs)'
             $problems++
         }
@@ -653,6 +789,232 @@ function Invoke-LtCheck {
     return 2
 }
 
+# Returns the warning text when the results directory is inside the Source build context and no path segment below
+# Source is excluded by Source/.dockerignore; otherwise an empty string.
+function Get-LtResultsDirectoryWarning {
+    param([string]$ResultsPath, [string]$SourceRoot)
+
+    $separators = [char[]]@([char]'\', [char]'/')
+    $prefix = $SourceRoot.TrimEnd($separators)
+    $inside = $false
+    $relative = ''
+    if ($ResultsPath.Equals($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $inside = $true
+    }
+    elseif (($ResultsPath.Length -gt ($prefix.Length + 1)) -and
+        $ResultsPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) -and
+        ($separators -contains $ResultsPath[$prefix.Length])) {
+        $inside = $true
+        $relative = $ResultsPath.Substring($prefix.Length + 1)
+    }
+    if (-not $inside) {
+        return ''
+    }
+    foreach ($segment in $relative.Split($separators)) {
+        if ($script:LtDockerIgnoredNames -ccontains $segment) {
+            return ''
+        }
+    }
+    return ("WARNING: results directory '" + $ResultsPath + "' is inside the Source build context and is not excluded by " +
+        'Source/.dockerignore; it will be sent to Docker on every build and will invalidate the image cache layers ' +
+        'after the source copy. Use the default location or a path outside Source.')
+}
+
+function Write-LtFailSummary {
+    param([string]$Mode, [string]$Reason, [string]$ResultsPath)
+
+    $text = 'linuxtest: FAIL (' + $Mode + ') - ' + $Reason
+    if (-not [string]::IsNullOrEmpty($ResultsPath)) {
+        $text += ' - results: ' + $ResultsPath
+    }
+    Write-LtOut $text
+}
+
+# Shared guard sequence for the run modes: layout, derivation, global.json drift, Docker preflight, and results
+# directory preflight, fail-fast. Prints the run header (and the failing labeled line on failure). Returns Ok, Reason,
+# Derivation, and ResultsPath.
+function Invoke-LtGuardSequence {
+    param([string]$Mode, [string]$SourceRoot, [string]$ResultsDir)
+
+    $outcome = [pscustomobject]@{ Ok = $false; Reason = ''; Derivation = $null; ResultsPath = '' }
+    Write-LtOut ('linuxtest ' + $Mode)
+    Write-LtReportLine 'Source root' $SourceRoot
+
+    $layout = Test-LtLayout -SourceRoot $SourceRoot
+    if ($layout.Status -eq 'FAIL') {
+        Write-LtReportLine 'Layout' (Get-LtResultText $layout)
+        $outcome.Reason = 'layout check failed'
+        return $outcome
+    }
+
+    $derivation = Get-LtDerivation -SourceRoot $SourceRoot
+    if ($derivation.Failure -eq 'NoTfms') {
+        Write-LtReportLine 'Highest TFM' ('FAIL: ' + (Get-LtNoTfmsMessage))
+        $outcome.Reason = 'no target frameworks found'
+        return $outcome
+    }
+    Write-LtReportLine 'Highest TFM' ($derivation.HighestTfm + ' (declared in: ' + ($derivation.HighestSources -join ', ') + ')')
+    Write-LtReportLine 'SDK line' $derivation.SdkLine
+    if ($derivation.Failure -eq 'NoTestTfms') {
+        Write-LtReportLine 'Test TFMs' ('FAIL: ' + (Get-LtNoTestTfmsMessage))
+        $outcome.Reason = 'no test target frameworks found'
+        return $outcome
+    }
+    $channelText = $derivation.RuntimeChannels
+    if ($channelText.Length -eq 0) {
+        $channelText = '(none)'
+    }
+    Write-LtReportLine 'Runtime channels' $channelText
+
+    $drift = Test-LtGlobalJson -SourceRoot $SourceRoot -Derivation $derivation
+    if ($drift.Status -eq 'FAIL') {
+        Write-LtReportLine 'global.json SDK' (Get-LtResultText $drift)
+        $outcome.Reason = 'global.json check failed'
+        return $outcome
+    }
+
+    $docker = Test-LtDockerPreflight
+    if ($docker.Status -eq 'FAIL') {
+        Write-LtReportLine 'Docker' (Get-LtResultText $docker)
+        $outcome.Reason = 'Docker preflight failed'
+        return $outcome
+    }
+
+    $resultsPath = Resolve-LtResultsDirectory -ResultsDir $ResultsDir -SourceRoot $SourceRoot
+    $results = Test-LtResultsDirectory -Path $resultsPath
+    if ($results.Status -eq 'FAIL') {
+        Write-LtReportLine 'Results directory' (Get-LtResultText $results)
+        $outcome.Reason = 'results directory check failed'
+        return $outcome
+    }
+
+    Write-LtReportLine 'Image' $script:LtImageName
+    Write-LtReportLine 'Results directory' $resultsPath
+    foreach ($warning in $derivation.Warnings) {
+        Write-LtOut $warning
+    }
+    $directoryWarning = Get-LtResultsDirectoryWarning -ResultsPath $resultsPath -SourceRoot $SourceRoot
+    if ($directoryWarning.Length -gt 0) {
+        Write-LtOut $directoryWarning
+    }
+
+    $outcome.Ok = $true
+    $outcome.Derivation = $derivation
+    $outcome.ResultsPath = $resultsPath
+    return $outcome
+}
+
+function Invoke-LtUnit {
+    param([string]$SourceRoot, [string]$ResultsDir)
+
+    $guard = Invoke-LtGuardSequence -Mode 'unit' -SourceRoot $SourceRoot -ResultsDir $ResultsDir
+    if (-not $guard.Ok) {
+        Write-LtFailSummary -Mode 'unit' -Reason $guard.Reason -ResultsPath ''
+        return 2
+    }
+    $resultsPath = $guard.ResultsPath
+
+    try {
+        [void][System.IO.Directory]::CreateDirectory($resultsPath)
+    }
+    catch {
+        Write-LtErr ('linuxtest: error: ' + $_.Exception.Message)
+        Write-LtFailSummary -Mode 'unit' -Reason 'could not create the results directory' -ResultsPath ''
+        return 2
+    }
+
+    Write-LtOut ("linuxtest: building image '" + $script:LtImageName + "' ...")
+    $buildArguments = @('build') + (Get-LtDockerBuildArgs -Derivation $guard.Derivation) +
+        @('-t', $script:LtImageName, '-f', (Join-Path $SourceRoot 'linuxtest.dockerfile'), $SourceRoot)
+    $exitCode = Invoke-LtDocker -Arguments $buildArguments
+    if ($exitCode -ne 0) {
+        Write-LtFailSummary -Mode 'unit' -Reason ('image build failed (docker build exit code ' + $exitCode + ')') `
+            -ResultsPath $resultsPath
+        return 2
+    }
+
+    Write-LtOut 'linuxtest: verifying image SDK and runtimes ...'
+    $assertArguments = @('run', '--rm') + (Get-LtDockerAssertArgs -Derivation $guard.Derivation) +
+        @($script:LtImageName, 'bash', '/app/linuxtest-assert.sh')
+    $exitCode = Invoke-LtDocker -Arguments $assertArguments
+    if ($exitCode -ne 0) {
+        Write-LtFailSummary -Mode 'unit' -Reason 'image assertion failed' -ResultsPath $resultsPath
+        return 2
+    }
+
+    Write-LtOut 'linuxtest: running unit tests in the container (Release, all test TFMs, Explicit tests excluded) ...'
+    $runArguments = @('run', '--rm', '--mount',
+        ('type=bind,source=' + $resultsPath + ',target=' + $script:LtContainerResultsPath), $script:LtImageName)
+    $exitCode = Invoke-LtDocker -Arguments $runArguments
+    if (($exitCode -ge 125) -and ($exitCode -le 127)) {
+        Write-LtFailSummary -Mode 'unit' -ResultsPath $resultsPath `
+            -Reason ('container could not run the test command (docker run exit code ' + $exitCode + ')')
+        return 2
+    }
+    if ($exitCode -ne 0) {
+        Write-LtFailSummary -Mode 'unit' -Reason ('tests failed (container exit code ' + $exitCode + ')') `
+            -ResultsPath $resultsPath
+        return 1
+    }
+
+    $resultFiles = @([System.IO.Directory]::GetFiles($resultsPath, '*' + $script:LtResultFilePattern) |
+            Where-Object { $_.EndsWith($script:LtResultFilePattern, [System.StringComparison]::OrdinalIgnoreCase) })
+    if ($resultFiles.Count -eq 0) {
+        Write-LtFailSummary -Mode 'unit' -Reason 'no test result files were produced' -ResultsPath $resultsPath
+        return 2
+    }
+    Write-LtOut ('linuxtest: PASS (unit) - results: ' + $resultsPath + ' (' + $resultFiles.Count + ' result file(s))')
+    return 0
+}
+
+function Invoke-LtClean {
+    Write-LtOut 'linuxtest clean'
+
+    $docker = Test-LtDockerPreflight
+    if ($docker.Status -eq 'FAIL') {
+        Write-LtReportLine 'Docker' (Get-LtResultText $docker)
+        Write-LtFailSummary -Mode 'clean' -Reason 'Docker preflight failed' -ResultsPath ''
+        return 2
+    }
+
+    $containers = Invoke-LtDockerCapture -Arguments @('ps', '-a', '-q', '--filter', ('ancestor=' + $script:LtImageName))
+    if ((-not $containers.Started) -or ($containers.ExitCode -ne 0)) {
+        Write-LtFailSummary -Mode 'clean' -ResultsPath '' `
+            -Reason ('could not list containers (docker ps exit code ' + $containers.ExitCode + ')')
+        return 2
+    }
+    $containerIds = @($containers.StdOut -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -gt 0 })
+    if ($containerIds.Count -gt 0) {
+        Write-LtOut ("linuxtest: containers created from image '" + $script:LtImageName +
+            "' exist and were not stopped or removed:")
+        foreach ($containerId in $containerIds) {
+            Write-LtOut ('  ' + $containerId + '   (remove with: docker rm -f ' + $containerId + ')')
+        }
+        Write-LtFailSummary -Mode 'clean' -ResultsPath '' -Reason ('leftover container(s) use the image (' + $containerIds.Count + ')')
+        return 2
+    }
+
+    $image = Invoke-LtDockerCapture -Arguments @('image', 'ls', '-q', $script:LtImageName)
+    if ((-not $image.Started) -or ($image.ExitCode -ne 0)) {
+        Write-LtFailSummary -Mode 'clean' -ResultsPath '' `
+            -Reason ('could not query the image (docker image ls exit code ' + $image.ExitCode + ')')
+        return 2
+    }
+    if ($image.StdOut.Trim().Length -eq 0) {
+        Write-LtOut ("linuxtest: PASS (clean) - image '" + $script:LtImageName + "' not found; nothing to remove")
+        return 0
+    }
+
+    $exitCode = Invoke-LtDocker -Arguments @('rmi', $script:LtImageName)
+    if ($exitCode -ne 0) {
+        Write-LtFailSummary -Mode 'clean' -ResultsPath '' `
+            -Reason ('could not remove the image (docker rmi exit code ' + $exitCode + ')')
+        return 2
+    }
+    Write-LtOut ("linuxtest: PASS (clean) - image '" + $script:LtImageName + "' removed")
+    return 0
+}
+
 function Invoke-LtMain {
     param([object[]]$Arguments)
 
@@ -671,14 +1033,29 @@ function Invoke-LtMain {
         return 2
     }
 
-    if ($parsed.Mode -ne 'check') {
-        Write-LtOut ("linuxtest: '" + $parsed.Mode + "' is not implemented yet.")
-        Write-LtOut ('linuxtest: FAIL (' + $parsed.Mode + ') - mode not implemented yet')
+    if ((($parsed.Mode -eq 'unit') -or ($parsed.Mode -eq 'clean')) -and ($null -ne $parsed.FirstReserved)) {
+        Write-LtErr ("linuxtest: error: option '" + $parsed.FirstReserved + "' is not implemented yet and cannot be used with '" +
+            $parsed.Mode + "'.")
+        foreach ($line in (Get-LtUsageLines)) {
+            Write-LtErr $line
+        }
         return 2
     }
 
     $sourceRoot = Get-LtSourceRoot
-    return (Invoke-LtCheck -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir)
+    if ($parsed.Mode -eq 'check') {
+        return (Invoke-LtCheck -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir)
+    }
+    if ($parsed.Mode -eq 'unit') {
+        return (Invoke-LtUnit -SourceRoot $sourceRoot -ResultsDir $parsed.ResultsDir)
+    }
+    if ($parsed.Mode -eq 'clean') {
+        return (Invoke-LtClean)
+    }
+
+    Write-LtOut ("linuxtest: '" + $parsed.Mode + "' is not implemented yet.")
+    Write-LtOut ('linuxtest: FAIL (' + $parsed.Mode + ') - mode not implemented yet')
+    return 2
 }
 
 #endregion
